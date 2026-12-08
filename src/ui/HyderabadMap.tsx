@@ -1,15 +1,27 @@
-/// <reference types="google.maps" />
-import { useEffect, useRef, useState } from 'react';
-import { APIProvider, AdvancedMarker, Map as GoogleMap, useMap } from '@vis.gl/react-google-maps';
-import type { FloodZone, LatLng, ReliefCamp, RerouteHighlight, Supplier, Vehicle } from '../data/types.ts';
+import { useEffect, useMemo, useState } from 'react';
+import L from 'leaflet';
 import {
-  HUSSAIN_SAGAR_POLYGON,
-  HYDERABAD_ARTERIAL_ROADS,
-  HYDERABAD_BOUNDS,
-  HYDERABAD_CENTER,
-  HYDERABAD_LOCALITIES,
-  MUSI_RIVER_PATH,
-} from '../data/hyderabad.ts';
+  Circle,
+  MapContainer,
+  Marker,
+  Polyline,
+  Popup,
+  TileLayer,
+  Tooltip,
+  useMap,
+  useMapEvents,
+} from 'react-leaflet';
+import type {
+  CustomRoutePlan,
+  FloodZone,
+  GeocodedPlace,
+  LatLng,
+  ReliefCamp,
+  RerouteHighlight,
+  Supplier,
+  Vehicle,
+} from '../data/types.ts';
+import { HYDERABAD_CENTER } from '../data/hyderabad.ts';
 
 interface HyderabadMapProps {
   suppliers: Supplier[];
@@ -19,185 +31,148 @@ interface HyderabadMapProps {
   latestReroute: RerouteHighlight | null;
   floodPlacementMode: boolean;
   selectedVehicleId: string | null;
+  userLocation: GeocodedPlace | null;
+  searchedLocation: GeocodedPlace | null;
+  customRoutePlan: CustomRoutePlan | null;
+  focusTarget: { center: LatLng; zoom?: number; key: number } | null;
   onSelectVehicle: (vehicleId: string) => void;
   onMapClickPlaceOrRemoveFlood: (coord: LatLng) => void;
   onRemoveFloodZone: (floodId: string) => void;
+  onSelectPlaceAsSource: (place: GeocodedPlace) => void;
+  onSelectPlaceAsDestination: (place: GeocodedPlace) => void;
 }
 
-const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() || '';
-const MAPS_MAP_ID = (import.meta.env.VITE_GOOGLE_MAPS_MAP_ID as string | undefined)?.trim() || 'DEMO_MAP_ID';
+const DEFAULT_DARK_TILE_URL =
+  'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+const DEFAULT_DARK_ATTRIBUTION =
+  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>';
 
-function GoogleMapOverlays({
-  vehicles,
-  floodZones,
-  latestReroute,
-  onRemoveFloodZone,
+const FALLBACK_OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const FALLBACK_OSM_ATTRIBUTION =
+  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+
+const CONFIGURED_TILE_URL =
+  (import.meta.env.VITE_OSM_TILE_URL as string | undefined)?.trim() || DEFAULT_DARK_TILE_URL;
+const CONFIGURED_TILE_ATTRIBUTION =
+  (import.meta.env.VITE_OSM_TILE_ATTRIBUTION as string | undefined)?.trim() ||
+  DEFAULT_DARK_ATTRIBUTION;
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function toLeafletPositions(path: LatLng[]): [number, number][] {
+  return path.map((pt) => [pt.lat, pt.lng]);
+}
+
+function createSupplierIcon(name: string, zoneLabel: string): L.DivIcon {
+  const safeTitle = escapeHtml(`${name} · ${zoneLabel}`);
+  return L.divIcon({
+    className: 'relief-custom-marker',
+    html: `<div style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:12px;background:#1F1F1F;border:2px solid #E6E6E6;color:#E6E6E6;font-size:11px;font-weight:700;white-space:nowrap;transform:translate(-50%,-50%);">${safeTitle}</div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+}
+
+function createCampIcon(name: string): L.DivIcon {
+  const safeTitle = escapeHtml(name);
+  return L.divIcon({
+    className: 'relief-custom-marker',
+    html: `<div style="display:inline-flex;align-items:center;padding:4px 10px;border-radius:12px;background:#D6D6D6;border:2px solid #121212;color:#121212;font-size:11px;font-weight:800;white-space:nowrap;transform:translate(-50%,-50%);">${safeTitle}</div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+}
+
+function createVehicleIcon(name: string, isMoving: boolean, isSelected: boolean): L.DivIcon {
+  const safeName = escapeHtml(name);
+  const bg = isMoving ? '#FFFFFF' : '#1F1F1F';
+  const color = isMoving ? '#121212' : '#E6E6E6';
+  const border = isSelected ? '#FF5A4F' : '#121212';
+  return L.divIcon({
+    className: 'relief-custom-marker',
+    html: `<div style="display:inline-flex;align-items:center;padding:4px 10px;border-radius:9999px;background:${bg};border:2.5px solid ${border};color:${color};font-size:11px;font-weight:800;white-space:nowrap;transform:translate(-50%,-50%);">${safeName}</div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+}
+
+function createPinIcon(label: string, inverted: boolean): L.DivIcon {
+  const safe = escapeHtml(label);
+  const bg = inverted ? '#D6D6D6' : '#121212';
+  const color = inverted ? '#121212' : '#E6E6E6';
+  return L.divIcon({
+    className: 'relief-custom-marker',
+    html: `<div style="display:inline-flex;align-items:center;padding:4px 10px;border-radius:9999px;background:${bg};border:2px solid #FFFFFF;color:${color};font-size:11px;font-weight:800;white-space:nowrap;transform:translate(-50%,-50%);">${safe}</div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+}
+
+function MapInteractionLayer({
+  floodPlacementMode,
+  onMapClickPlaceOrRemoveFlood,
 }: {
-  vehicles: Vehicle[];
-  floodZones: FloodZone[];
-  latestReroute: RerouteHighlight | null;
-  onRemoveFloodZone: (floodId: string) => void;
+  floodPlacementMode: boolean;
+  onMapClickPlaceOrRemoveFlood: (coord: LatLng) => void;
 }) {
   const map = useMap();
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
-  const circlesRef = useRef<google.maps.Circle[]>([]);
-  const removeCallbackRef = useRef(onRemoveFloodZone);
-  removeCallbackRef.current = onRemoveFloodZone;
 
   useEffect(() => {
-    if (!map || typeof google === 'undefined' || !google.maps) return;
-
-    // Clear previous overlays safely
-    for (const line of polylinesRef.current) {
-      line.setMap(null);
+    const container = map.getContainer();
+    if (floodPlacementMode) {
+      container.classList.add('flood-placement-cursor');
+    } else {
+      container.classList.remove('flood-placement-cursor');
     }
-    polylinesRef.current = [];
+    return () => container.classList.remove('flood-placement-cursor');
+  }, [map, floodPlacementMode]);
 
-    for (const circle of circlesRef.current) {
-      circle.setMap(null);
-    }
-    circlesRef.current = [];
-
-    const dashSymbol: google.maps.Symbol = {
-      path: 'M 0,-1 0,1',
-      strokeOpacity: 0.9,
-      strokeColor: '#BDBDBD',
-      strokeWeight: 3,
-      scale: 3,
-    };
-
-    // Draw invalidated old routes dashed
-    for (const vehicle of vehicles) {
-      if (vehicle.previousRoute && vehicle.previousRoute.path.length >= 2) {
-        const oldLine = new google.maps.Polyline({
-          path: vehicle.previousRoute.path,
-          strokeOpacity: 0,
-          icons: [{ icon: dashSymbol, offset: '0', repeat: '16px' }],
-          zIndex: 10,
-          map,
-        });
-        polylinesRef.current.push(oldLine);
-      }
-
-      if (vehicle.activeRoute && vehicle.activeRoute.path.length >= 2) {
-        const activeLine = new google.maps.Polyline({
-          path: vehicle.activeRoute.path,
-          strokeColor: '#FFFFFF',
-          strokeOpacity: 1,
-          strokeWeight: 4,
-          zIndex: 20,
-          map,
-        });
-        polylinesRef.current.push(activeLine);
-      }
-
-      if (vehicle.status === 'en_route_to_supplier' && vehicle.nextLegRoute && vehicle.nextLegRoute.path.length >= 2) {
-        const plannedLine = new google.maps.Polyline({
-          path: vehicle.nextLegRoute.path,
-          strokeColor: '#9E9E9E',
-          strokeOpacity: 0.75,
-          strokeWeight: 2,
-          zIndex: 12,
-          map,
-        });
-        polylinesRef.current.push(plannedLine);
-      }
-    }
-
-    // Also render latest reroute oldPath if the vehicle has since completed or switched
-    if (latestReroute && latestReroute.oldPath.length >= 2) {
-      const stillShown = vehicles.some(
-        (v) => v.id === latestReroute.vehicleId && v.previousRoute && v.previousRoute.path.length >= 2,
-      );
-      if (!stillShown) {
-        const oldLine = new google.maps.Polyline({
-          path: latestReroute.oldPath,
-          strokeOpacity: 0,
-          icons: [{ icon: dashSymbol, offset: '0', repeat: '16px' }],
-          zIndex: 9,
-          map,
-        });
-        polylinesRef.current.push(oldLine);
-      }
-    }
-
-    // Draw flood zones in #FF5A4F
-    for (const zone of floodZones) {
-      const circle = new google.maps.Circle({
-        center: zone.center,
-        radius: zone.radiusMeters,
-        fillColor: '#FF5A4F',
-        fillOpacity: 0.28,
-        strokeColor: '#FF5A4F',
-        strokeOpacity: 1,
-        strokeWeight: 2,
-        clickable: true,
-        zIndex: 15,
-        map,
+  useMapEvents({
+    click(e) {
+      if (!floodPlacementMode) return;
+      onMapClickPlaceOrRemoveFlood({
+        lat: Number(e.latlng.lat.toFixed(6)),
+        lng: Number(e.latlng.lng.toFixed(6)),
       });
-
-      circle.addListener('click', () => {
-        removeCallbackRef.current(zone.id);
-      });
-
-      circlesRef.current.push(circle);
-    }
-
-    return () => {
-      for (const line of polylinesRef.current) {
-        line.setMap(null);
-      }
-      polylinesRef.current = [];
-      for (const circle of circlesRef.current) {
-        circle.setMap(null);
-      }
-      circlesRef.current = [];
-    };
-  }, [map, vehicles, floodZones, latestReroute]);
+    },
+  });
 
   return null;
 }
 
-const SVG_W = 1000;
-const SVG_H = 620;
+function MapViewportController({
+  focusTarget,
+  customRoutePlan,
+}: {
+  focusTarget: { center: LatLng; zoom?: number; key: number } | null;
+  customRoutePlan: CustomRoutePlan | null;
+}) {
+  const map = useMap();
 
-function projectToSvg(coord: LatLng): { x: number; y: number } {
-  const xNorm =
-    (coord.lng - HYDERABAD_BOUNDS.west) / (HYDERABAD_BOUNDS.east - HYDERABAD_BOUNDS.west);
-  const yNorm =
-    (HYDERABAD_BOUNDS.north - coord.lat) / (HYDERABAD_BOUNDS.north - HYDERABAD_BOUNDS.south);
-  return {
-    x: xNorm * SVG_W,
-    y: yNorm * SVG_H,
-  };
+  useEffect(() => {
+    if (!focusTarget) return;
+    map.flyTo([focusTarget.center.lat, focusTarget.center.lng], focusTarget.zoom ?? 13, {
+      duration: 0.6,
+    });
+  }, [map, focusTarget]);
+
+  useEffect(() => {
+    if (!customRoutePlan || customRoutePlan.route.path.length < 2) return;
+    const bounds = L.latLngBounds(toLeafletPositions(customRoutePlan.route.path));
+    map.fitBounds(bounds, { padding: [48, 48], maxZoom: 14 });
+  }, [map, customRoutePlan]);
+
+  return null;
 }
 
-function unprojectFromSvg(x: number, y: number): LatLng {
-  const lng =
-    HYDERABAD_BOUNDS.west + (x / SVG_W) * (HYDERABAD_BOUNDS.east - HYDERABAD_BOUNDS.west);
-  const lat =
-    HYDERABAD_BOUNDS.north - (y / SVG_H) * (HYDERABAD_BOUNDS.north - HYDERABAD_BOUNDS.south);
-  return {
-    lat: Number(lat.toFixed(6)),
-    lng: Number(lng.toFixed(6)),
-  };
-}
-
-function metersToSvgRadius(meters: number): number {
-  const latSpanMeters = (HYDERABAD_BOUNDS.north - HYDERABAD_BOUNDS.south) * 111320;
-  return (meters / latSpanMeters) * SVG_H;
-}
-
-function toPolylinePoints(path: LatLng[]): string {
-  return path
-    .map((pt) => {
-      const p = projectToSvg(pt);
-      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
-    })
-    .join(' ');
-}
-
-function FallbackVectorMap({
+export function HyderabadMap({
   suppliers,
   camps,
   vehicles,
@@ -205,402 +180,385 @@ function FallbackVectorMap({
   latestReroute,
   floodPlacementMode,
   selectedVehicleId,
+  userLocation,
+  searchedLocation,
+  customRoutePlan,
+  focusTarget,
   onSelectVehicle,
   onMapClickPlaceOrRemoveFlood,
   onRemoveFloodZone,
+  onSelectPlaceAsSource,
+  onSelectPlaceAsDestination,
 }: HyderabadMapProps) {
-  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [useStandardOsmFallback, setUseStandardOsmFallback] = useState(false);
+  const [tileErrorCount, setTileErrorCount] = useState(0);
 
-  const handleSvgClick = (event: React.MouseEvent<SVGSVGElement>) => {
-    if (!floodPlacementMode || !svgRef.current) return;
-    const rect = svgRef.current.getBoundingClientRect();
-    const x = ((event.clientX - rect.left) / rect.width) * SVG_W;
-    const y = ((event.clientY - rect.top) / rect.height) * SVG_H;
-    onMapClickPlaceOrRemoveFlood(unprojectFromSvg(x, y));
-  };
+  const activeTileUrl = useStandardOsmFallback ? FALLBACK_OSM_TILE_URL : CONFIGURED_TILE_URL;
+  const activeAttribution = useStandardOsmFallback
+    ? FALLBACK_OSM_ATTRIBUTION
+    : CONFIGURED_TILE_ATTRIBUTION;
+
+  const supplierIcons = useMemo(() => {
+    const icons: Record<string, L.DivIcon> = {};
+    for (const sup of suppliers) {
+      icons[sup.id] = createSupplierIcon(sup.name, sup.zoneLabel);
+    }
+    return icons;
+  }, [suppliers]);
+
+  const campIcons = useMemo(() => {
+    const icons: Record<string, L.DivIcon> = {};
+    for (const camp of camps) {
+      icons[camp.id] = createCampIcon(camp.name);
+    }
+    return icons;
+  }, [camps]);
+
+  const userLocIcon = useMemo(() => createPinIcon('My Location', false), []);
+  const searchedPinIcon = useMemo(
+    () => createPinIcon(searchedLocation?.shortName || 'Searched', true),
+    [searchedLocation?.shortName],
+  );
+  const sourcePinIcon = useMemo(() => createPinIcon('Source A', true), []);
+  const destPinIcon = useMemo(() => createPinIcon('Dest B', true), []);
+
+  const showSeparateLatestOldPath =
+    latestReroute &&
+    latestReroute.oldPath.length >= 2 &&
+    !vehicles.some((v) => v.id === latestReroute.vehicleId && v.previousRoute);
 
   return (
-    <div className="relative w-full h-full bg-[#161616] select-none overflow-hidden rounded-[24px]">
-      <svg
-        ref={svgRef}
-        viewBox={`0 0 ${SVG_W} ${SVG_H}`}
-        role="img"
-        aria-label="Hyderabad dark tactical flood relief map showing suppliers, relief camps, vehicles, white routes, dashed rerouted paths, and red flood zones"
-        onClick={handleSvgClick}
-        className={`w-full h-full block ${floodPlacementMode ? 'cursor-crosshair' : 'cursor-default'}`}
-        preserveAspectRatio="xMidYMid slice"
+    <div
+      className={`relative w-full h-[420px] sm:h-[480px] lg:h-[540px] rounded-[24px] overflow-hidden border border-[#2B2B2B] bg-[#161616] ${
+        useStandardOsmFallback ? 'osm-dark-filter' : ''
+      }`}
+    >
+      <MapContainer
+        center={[HYDERABAD_CENTER.lat, HYDERABAD_CENTER.lng]}
+        zoom={12}
+        minZoom={10}
+        maxZoom={18}
+        scrollWheelZoom={true}
+        attributionControl={true}
+        style={{ width: '100%', height: '100%' }}
       >
-        {/* Dark urban coordinate grid */}
-        <rect x="0" y="0" width={SVG_W} height={SVG_H} fill="#161616" />
-        {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => (
-          <line
-            key={`v-${i}`}
-            x1={i * 100}
-            y1={0}
-            x2={i * 100}
-            y2={SVG_H}
-            stroke="#222222"
-            strokeWidth="1"
-          />
-        ))}
-        {[1, 2, 3, 4, 5].map((i) => (
-          <line
-            key={`h-${i}`}
-            x1={0}
-            y1={i * 104}
-            x2={SVG_W}
-            y2={i * 104}
-            stroke="#222222"
-            strokeWidth="1"
-          />
-        ))}
-
-        {/* Hussain Sagar Lake */}
-        <polygon
-          points={toPolylinePoints(HUSSAIN_SAGAR_POLYGON)}
-          fill="#202428"
-          stroke="#2E343B"
-          strokeWidth="1.5"
+        <TileLayer
+          url={activeTileUrl}
+          attribution={activeAttribution}
+          eventHandlers={{
+            tileerror: () => {
+              setTileErrorCount((count) => {
+                const next = count + 1;
+                if (next >= 4 && !useStandardOsmFallback) {
+                  setUseStandardOsmFallback(true);
+                }
+                return next;
+              });
+            },
+          }}
         />
 
-        {/* Musi River */}
-        <polyline
-          points={toPolylinePoints(MUSI_RIVER_PATH)}
-          fill="none"
-          stroke="#262C33"
-          strokeWidth="9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
+        <MapInteractionLayer
+          floodPlacementMode={floodPlacementMode}
+          onMapClickPlaceOrRemoveFlood={onMapClickPlaceOrRemoveFlood}
         />
 
-        {/* Hyderabad Arterial Road Network */}
-        {HYDERABAD_ARTERIAL_ROADS.map((road, idx) => (
-          <polyline
-            key={`road-${idx}`}
-            points={toPolylinePoints(road)}
-            fill="none"
-            stroke="#2C2C2C"
-            strokeWidth={idx === 2 ? '3.5' : '2.5'}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        ))}
-
-        {/* Locality Labels */}
-        {HYDERABAD_LOCALITIES.map((loc) => {
-          const p = projectToSvg(loc.position);
-          return (
-            <text
-              key={loc.name}
-              x={p.x}
-              y={p.y + 4}
-              fill="#5A5A5A"
-              fontSize="11"
-              fontWeight="600"
-              textAnchor="middle"
-              pointerEvents="none"
-            >
-              {loc.name}
-            </text>
-          );
-        })}
+        <MapViewportController focusTarget={focusTarget} customRoutePlan={customRoutePlan} />
 
         {/* Flood Zones (#FF5A4F) */}
-        {floodZones.map((zone) => {
-          const c = projectToSvg(zone.center);
-          const r = Math.max(18, metersToSvgRadius(zone.radiusMeters));
-          return (
-            <g
-              key={zone.id}
-              onClick={(e) => {
-                e.stopPropagation();
+        {floodZones.map((zone) => (
+          <Circle
+            key={zone.id}
+            center={[zone.center.lat, zone.center.lng]}
+            radius={zone.radiusMeters}
+            pathOptions={{
+              color: '#FF5A4F',
+              weight: 2.5,
+              fillColor: '#FF5A4F',
+              fillOpacity: 0.26,
+            }}
+            eventHandlers={{
+              click: (e) => {
+                L.DomEvent.stopPropagation(e);
                 onRemoveFloodZone(zone.id);
-              }}
-              className="cursor-pointer"
-            >
-              <circle
-                cx={c.x}
-                cy={c.y}
-                r={r}
-                fill="#FF5A4F"
-                fillOpacity="0.24"
-                stroke="#FF5A4F"
-                strokeWidth="2.5"
-              />
-              <circle cx={c.x} cy={c.y} r="4" fill="#FF5A4F" />
-              <text
-                x={c.x}
-                y={c.y - r - 7}
-                fill="#FF5A4F"
-                fontSize="11"
-                fontWeight="700"
-                textAnchor="middle"
-              >
-                {zone.label} (click to clear)
-              </text>
-            </g>
-          );
-        })}
+              },
+            }}
+          >
+            <Tooltip direction="top" sticky>
+              {zone.label} — click to remove
+            </Tooltip>
+          </Circle>
+        ))}
 
         {/* Invalidated Old Routes (Dashed) */}
         {vehicles.map((vehicle) =>
           vehicle.previousRoute && vehicle.previousRoute.path.length >= 2 ? (
-            <polyline
+            <Polyline
               key={`prev-${vehicle.id}`}
-              points={toPolylinePoints(vehicle.previousRoute.path)}
-              fill="none"
-              stroke="#B0B0B0"
-              strokeWidth="3.5"
-              strokeDasharray="10 8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
+              positions={toLeafletPositions(vehicle.previousRoute.path)}
+              pathOptions={{
+                color: '#B5B5B5',
+                weight: 3.5,
+                opacity: 0.9,
+                dashArray: '10 8',
+              }}
             />
           ) : null,
         )}
 
-        {/* Latest reroute old path if vehicle already switched leg */}
-        {latestReroute &&
-          latestReroute.oldPath.length >= 2 &&
-          !vehicles.some((v) => v.id === latestReroute.vehicleId && v.previousRoute) && (
-            <polyline
-              points={toPolylinePoints(latestReroute.oldPath)}
-              fill="none"
-              stroke="#9E9E9E"
-              strokeWidth="3"
-              strokeDasharray="10 8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          )}
+        {showSeparateLatestOldPath && latestReroute && (
+          <Polyline
+            positions={toLeafletPositions(latestReroute.oldPath)}
+            pathOptions={{
+              color: '#9E9E9E',
+              weight: 3,
+              opacity: 0.85,
+              dashArray: '10 8',
+            }}
+          />
+        )}
 
         {/* Planned Second Leg (Supplier -> Camp) */}
         {vehicles.map((vehicle) =>
           vehicle.status === 'en_route_to_supplier' &&
           vehicle.nextLegRoute &&
           vehicle.nextLegRoute.path.length >= 2 ? (
-            <polyline
+            <Polyline
               key={`next-${vehicle.id}`}
-              points={toPolylinePoints(vehicle.nextLegRoute.path)}
-              fill="none"
-              stroke="#7A7A7A"
-              strokeWidth="2"
-              strokeDasharray="4 6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
+              positions={toLeafletPositions(vehicle.nextLegRoute.path)}
+              pathOptions={{
+                color: '#808080',
+                weight: 2.2,
+                opacity: 0.75,
+                dashArray: '4 7',
+              }}
             />
           ) : null,
         )}
 
-        {/* Active Safe Routes (Solid White) */}
+        {/* Active Safe Vehicle Routes (Solid White) */}
         {vehicles.map((vehicle) =>
           vehicle.activeRoute && vehicle.activeRoute.path.length >= 2 ? (
-            <polyline
+            <Polyline
               key={`active-${vehicle.id}`}
-              points={toPolylinePoints(vehicle.activeRoute.path)}
-              fill="none"
-              stroke="#FFFFFF"
-              strokeWidth={selectedVehicleId === vehicle.id ? '5' : '3.8'}
-              strokeLinecap="round"
-              strokeLinejoin="round"
+              positions={toLeafletPositions(vehicle.activeRoute.path)}
+              pathOptions={{
+                color: '#FFFFFF',
+                weight: selectedVehicleId === vehicle.id ? 5 : 3.8,
+                opacity: 1,
+              }}
             />
           ) : null,
+        )}
+
+        {/* Custom Source -> Destination Road Route */}
+        {customRoutePlan && customRoutePlan.route.path.length >= 2 && (
+          <>
+            <Polyline
+              positions={toLeafletPositions(customRoutePlan.route.path)}
+              pathOptions={{
+                color: '#D6D6D6',
+                weight: 4.5,
+                opacity: 0.95,
+              }}
+            >
+              <Tooltip sticky>
+                {customRoutePlan.sourcePlace.shortName} → {customRoutePlan.destinationPlace.shortName} ·{' '}
+                {(customRoutePlan.route.distanceMeters / 1000).toFixed(1)} km ·{' '}
+                {Math.max(1, Math.round(customRoutePlan.route.durationSeconds / 60))} min
+              </Tooltip>
+            </Polyline>
+            <Marker
+              position={[customRoutePlan.sourcePlace.lat, customRoutePlan.sourcePlace.lng]}
+              icon={sourcePinIcon}
+            >
+              <Popup>
+                <div className="text-xs space-y-1">
+                  <p className="font-bold">Route Source</p>
+                  <p>{customRoutePlan.sourcePlace.displayName}</p>
+                </div>
+              </Popup>
+            </Marker>
+            <Marker
+              position={[
+                customRoutePlan.destinationPlace.lat,
+                customRoutePlan.destinationPlace.lng,
+              ]}
+              icon={destPinIcon}
+            >
+              <Popup>
+                <div className="text-xs space-y-1">
+                  <p className="font-bold">Route Destination</p>
+                  <p>{customRoutePlan.destinationPlace.displayName}</p>
+                </div>
+              </Popup>
+            </Marker>
+          </>
         )}
 
         {/* Suppliers */}
-        {suppliers.map((sup) => {
-          const p = projectToSvg(sup.position);
-          return (
-            <g key={sup.id}>
-              <rect
-                x={p.x - 12}
-                y={p.y - 12}
-                width="24"
-                height="24"
-                rx="7"
-                fill="#1F1F1F"
-                stroke="#E6E6E6"
-                strokeWidth="2"
-              />
-              <text
-                x={p.x}
-                y={p.y + 4}
-                fill="#E6E6E6"
-                fontSize="11"
-                fontWeight="800"
-                textAnchor="middle"
-              >
-                {sup.name.slice(-1)}
-              </text>
-              <text
-                x={p.x}
-                y={p.y - 18}
-                fill="#E6E6E6"
-                fontSize="11"
-                fontWeight="700"
-                textAnchor="middle"
-              >
-                {sup.name} · {sup.zoneLabel}
-              </text>
-            </g>
-          );
-        })}
-
-        {/* Relief Camps */}
-        {camps.map((camp) => {
-          const p = projectToSvg(camp.position);
-          return (
-            <g key={camp.id}>
-              <polygon
-                points={`${p.x},${p.y - 14} ${p.x + 14},${p.y + 11} ${p.x - 14},${p.y + 11}`}
-                fill="#D6D6D6"
-                stroke="#121212"
-                strokeWidth="2"
-              />
-              <text
-                x={p.x}
-                y={p.y + 26}
-                fill="#D6D6D6"
-                fontSize="11"
-                fontWeight="700"
-                textAnchor="middle"
-              >
-                {camp.name}
-              </text>
-            </g>
-          );
-        })}
-
-        {/* Vehicles (Simulated GPS) */}
-        {vehicles.map((veh) => {
-          const p = projectToSvg(veh.telemetry.position);
-          const isSelected = selectedVehicleId === veh.id;
-          const isMoving = veh.status !== 'idle';
-          return (
-            <g
-              key={veh.id}
-              onClick={(e) => {
-                e.stopPropagation();
-                onSelectVehicle(veh.id);
-              }}
-              className="cursor-pointer"
-            >
-              <circle
-                cx={p.x}
-                cy={p.y}
-                r={isSelected ? '14' : '11'}
-                fill={isMoving ? '#FFFFFF' : '#1F1F1F'}
-                stroke={isSelected ? '#FF5A4F' : '#121212'}
-                strokeWidth={isSelected ? '3' : '2.5'}
-              />
-              <text
-                x={p.x}
-                y={p.y + 4}
-                fill={isMoving ? '#121212' : '#E6E6E6'}
-                fontSize="10"
-                fontWeight="800"
-                textAnchor="middle"
-              >
-                {veh.name.slice(-2)}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
-    </div>
-  );
-}
-
-export function HyderabadMap(props: HyderabadMapProps) {
-  const [mapsLoadFailed, setMapsLoadFailed] = useState(false);
-
-  const useLiveGoogleMaps = Boolean(MAPS_API_KEY) && !mapsLoadFailed;
-
-  return (
-    <div className="relative w-full h-[420px] sm:h-[480px] lg:h-[540px] rounded-[24px] overflow-hidden border border-[#2B2B2B] bg-[#161616]">
-      {useLiveGoogleMaps ? (
-        <APIProvider
-          apiKey={MAPS_API_KEY}
-          language="en"
-          region="IN"
-          onError={() => setMapsLoadFailed(true)}
-        >
-          <GoogleMap
-            style={{ width: '100%', height: '100%' }}
-            defaultCenter={HYDERABAD_CENTER}
-            defaultZoom={12}
-            mapId={MAPS_MAP_ID}
-            colorScheme="DARK"
-            gestureHandling="greedy"
-            disableDefaultUI={false}
-            streetViewControl={false}
-            mapTypeControl={false}
-            fullscreenControl={false}
-            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-            onClick={(ev) => {
-              if (!props.floodPlacementMode) return;
-              const latLng = ev.detail.latLng;
-              if (latLng) {
-                props.onMapClickPlaceOrRemoveFlood({ lat: latLng.lat, lng: latLng.lng });
-              }
-            }}
+        {suppliers.map((sup) => (
+          <Marker
+            key={sup.id}
+            position={[sup.position.lat, sup.position.lng]}
+            icon={supplierIcons[sup.id]}
           >
-            <GoogleMapOverlays
-              vehicles={props.vehicles}
-              floodZones={props.floodZones}
-              latestReroute={props.latestReroute}
-              onRemoveFloodZone={props.onRemoveFloodZone}
-            />
-
-            {props.suppliers.map((sup) => (
-              <AdvancedMarker key={sup.id} position={sup.position} title={`${sup.name} (${sup.zoneLabel})`}>
-                <div className="px-2.5 py-1 rounded-[12px] bg-[#1F1F1F] border border-[#E6E6E6] text-[#E6E6E6] text-[11px] font-bold whitespace-nowrap">
-                  {sup.name} · {sup.zoneLabel}
+            <Popup>
+              <div className="text-xs space-y-2 min-w-[180px]">
+                <div>
+                  <p className="font-bold text-[#E6E6E6]">
+                    {sup.name} ({sup.zoneLabel})
+                  </p>
+                  <p className="text-[#9E9E9E]">{sup.areaName}</p>
                 </div>
-              </AdvancedMarker>
-            ))}
-
-            {props.camps.map((camp) => (
-              <AdvancedMarker key={camp.id} position={camp.position} title={camp.name}>
-                <div className="px-2.5 py-1 rounded-[12px] bg-[#D6D6D6] border border-[#121212] text-[#121212] text-[11px] font-extrabold whitespace-nowrap">
-                  {camp.name}
-                </div>
-              </AdvancedMarker>
-            ))}
-
-            {props.vehicles.map((veh) => {
-              const isSelected = props.selectedVehicleId === veh.id;
-              const isMoving = veh.status !== 'idle';
-              return (
-                <AdvancedMarker
-                  key={veh.id}
-                  position={veh.telemetry.position}
-                  title={`${veh.name} — Simulated GPS`}
-                  onClick={() => props.onSelectVehicle(veh.id)}
-                >
+                <div className="flex gap-1.5 pt-1">
                   <button
                     type="button"
-                    aria-label={`Select ${veh.name} at ${veh.telemetry.currentArea}`}
-                    className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold border-2 cursor-pointer whitespace-nowrap ${
-                      isMoving
-                        ? 'bg-[#FFFFFF] text-[#121212]'
-                        : 'bg-[#1F1F1F] text-[#E6E6E6]'
-                    } ${isSelected ? 'border-[#FF5A4F]' : 'border-[#121212]'}`}
+                    onClick={() =>
+                      onSelectPlaceAsSource({
+                        id: sup.id,
+                        shortName: `${sup.name} (${sup.zoneLabel})`,
+                        displayName: `${sup.name} — ${sup.areaName}`,
+                        lat: sup.position.lat,
+                        lng: sup.position.lng,
+                        category: 'supplier',
+                        source: 'preset',
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-full bg-[#D6D6D6] text-[#121212] font-bold cursor-pointer"
                   >
-                    {veh.name}
+                    Set Source
                   </button>
-                </AdvancedMarker>
-              );
-            })}
-          </GoogleMap>
-        </APIProvider>
-      ) : (
-        <FallbackVectorMap {...props} />
-      )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSelectPlaceAsDestination({
+                        id: sup.id,
+                        shortName: `${sup.name} (${sup.zoneLabel})`,
+                        displayName: `${sup.name} — ${sup.areaName}`,
+                        lat: sup.position.lat,
+                        lng: sup.position.lng,
+                        category: 'supplier',
+                        source: 'preset',
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-full bg-[#121212] border border-[#444444] text-[#E6E6E6] font-bold cursor-pointer"
+                  >
+                    Set Dest
+                  </button>
+                </div>
+              </div>
+            </Popup>
+          </Marker>
+        ))}
+
+        {/* Relief Camps */}
+        {camps.map((camp) => (
+          <Marker
+            key={camp.id}
+            position={[camp.position.lat, camp.position.lng]}
+            icon={campIcons[camp.id]}
+          >
+            <Popup>
+              <div className="text-xs space-y-2 min-w-[180px]">
+                <div>
+                  <p className="font-bold text-[#E6E6E6]">{camp.name}</p>
+                  <p className="text-[#9E9E9E]">
+                    {camp.areaName} · {camp.occupants} residents
+                  </p>
+                </div>
+                <div className="flex gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSelectPlaceAsSource({
+                        id: camp.id,
+                        shortName: camp.name,
+                        displayName: `${camp.name} — ${camp.areaName}`,
+                        lat: camp.position.lat,
+                        lng: camp.position.lng,
+                        category: 'camp',
+                        source: 'preset',
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-full bg-[#D6D6D6] text-[#121212] font-bold cursor-pointer"
+                  >
+                    Set Source
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSelectPlaceAsDestination({
+                        id: camp.id,
+                        shortName: camp.name,
+                        displayName: `${camp.name} — ${camp.areaName}`,
+                        lat: camp.position.lat,
+                        lng: camp.position.lng,
+                        category: 'camp',
+                        source: 'preset',
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-full bg-[#121212] border border-[#444444] text-[#E6E6E6] font-bold cursor-pointer"
+                  >
+                    Set Dest
+                  </button>
+                </div>
+              </div>
+            </Popup>
+          </Marker>
+        ))}
+
+        {/* Vehicles (Simulated GPS) */}
+        {vehicles.map((veh) => (
+          <Marker
+            key={veh.id}
+            position={[veh.telemetry.position.lat, veh.telemetry.position.lng]}
+            icon={createVehicleIcon(
+              veh.name,
+              veh.status !== 'idle',
+              selectedVehicleId === veh.id,
+            )}
+            eventHandlers={{
+              click: () => onSelectVehicle(veh.id),
+            }}
+          >
+            <Tooltip direction="top" offset={[0, -14]}>
+              {veh.name} · {veh.telemetry.currentArea} ({veh.telemetry.sourceLabel})
+            </Tooltip>
+          </Marker>
+        ))}
+
+        {/* User Browser GPS Current Location */}
+        {userLocation && (
+          <Marker position={[userLocation.lat, userLocation.lng]} icon={userLocIcon}>
+            <Popup>
+              <div className="text-xs space-y-1">
+                <p className="font-bold">Current Location (Browser GPS)</p>
+                <p className="text-[#9E9E9E]">{userLocation.displayName}</p>
+              </div>
+            </Popup>
+          </Marker>
+        )}
+
+        {/* Nominatim Searched Location Marker */}
+        {searchedLocation &&
+          searchedLocation.id !== customRoutePlan?.sourcePlace.id &&
+          searchedLocation.id !== customRoutePlan?.destinationPlace.id && (
+            <Marker position={[searchedLocation.lat, searchedLocation.lng]} icon={searchedPinIcon}>
+              <Popup>
+                <div className="text-xs space-y-1">
+                  <p className="font-bold">{searchedLocation.shortName}</p>
+                  <p className="text-[#9E9E9E]">{searchedLocation.displayName}</p>
+                </div>
+              </Popup>
+            </Marker>
+          )}
+      </MapContainer>
 
       {/* Compact Legend Bar (flat solid surface, zero glassmorphism) */}
       <div
         aria-label="Map legend"
-        className="absolute bottom-3 left-3 right-3 sm:right-auto flex flex-wrap items-center gap-x-4 gap-y-1.5 bg-[#121212] border border-[#2B2B2B] rounded-full px-4 py-2 text-[11px] text-[#E6E6E6]"
+        className="pointer-events-auto absolute bottom-8 left-3 z-[400] flex flex-wrap items-center gap-x-4 gap-y-1.5 bg-[#121212] border border-[#2B2B2B] rounded-full px-4 py-2 text-[11px] text-[#E6E6E6]"
       >
         <span className="flex items-center gap-1.5 whitespace-nowrap">
           <span className="inline-block w-4 h-[3px] bg-[#FFFFFF]" aria-hidden="true" />
@@ -614,14 +572,11 @@ export function HyderabadMap(props: HyderabadMapProps) {
           Old rerouted path
         </span>
         <span className="flex items-center gap-1.5 whitespace-nowrap">
-          <span
-            className="inline-block w-3 h-3 rounded-full bg-[#FF5A4F]"
-            aria-hidden="true"
-          />
+          <span className="inline-block w-3 h-3 rounded-full bg-[#FF5A4F]" aria-hidden="true" />
           Flood zone
         </span>
         <span className="text-[#9E9E9E] whitespace-nowrap">
-          {useLiveGoogleMaps ? 'Google Maps Dark' : 'Hyderabad Vector Map'}
+          OSM · OSRM{tileErrorCount >= 4 ? ' (OSM fallback)' : ''}
         </span>
       </div>
     </div>

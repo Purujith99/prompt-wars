@@ -1,5 +1,7 @@
 import type {
+  CustomRoutePlan,
   FloodZone,
+  GeocodedPlace,
   LatLng,
   ReliefCamp,
   RerouteHighlight,
@@ -10,6 +12,7 @@ import type {
 } from '../data/types.ts';
 import { ITEM_LABELS } from '../data/hyderabad.ts';
 import { HyderabadMap } from './HyderabadMap.tsx';
+import { LocationRoutePanel } from './LocationRoutePanel.tsx';
 import { Pause, Play, RotateCcw, AlertTriangle, CloudRain, Trash2 } from 'lucide-react';
 
 interface MapWorkspaceProps {
@@ -25,6 +28,17 @@ interface MapWorkspaceProps {
   isPlaying: boolean;
   speedMultiplier: 1 | 2 | 4;
   isReplanning: boolean;
+  userLocation: GeocodedPlace | null;
+  isLocatingUser: boolean;
+  locationError: string | null;
+  searchedLocation: GeocodedPlace | null;
+  sourcePlace: GeocodedPlace | null;
+  destinationPlace: GeocodedPlace | null;
+  customRoutePlan: CustomRoutePlan | null;
+  isCalculatingCustomRoute: boolean;
+  customRouteError: string | null;
+  avoidFloodsOnCustomRoute: boolean;
+  focusTarget: { center: LatLng; zoom?: number; key: number } | null;
   onToggleFloodPlacementMode: () => void;
   onFloodActiveRoute: () => void;
   onClearAllFloods: () => void;
@@ -34,6 +48,14 @@ interface MapWorkspaceProps {
   onTogglePlay: () => void;
   onChangeSpeed: (speed: 1 | 2 | 4) => void;
   onResetSimulation: () => void;
+  onLocateUser: () => void;
+  onFocusPlace: (place: GeocodedPlace) => void;
+  onSelectSource: (place: GeocodedPlace | null) => void;
+  onSelectDestination: (place: GeocodedPlace | null) => void;
+  onToggleAvoidFloods: () => void;
+  onCalculateCustomRoute: () => void;
+  onClearCustomRoute: () => void;
+  onPlaceFloodAtLocation: (place: GeocodedPlace) => void;
 }
 
 function formatEta(etaSeconds: number | null): string {
@@ -78,6 +100,17 @@ export function MapWorkspace({
   isPlaying,
   speedMultiplier,
   isReplanning,
+  userLocation,
+  isLocatingUser,
+  locationError,
+  searchedLocation,
+  sourcePlace,
+  destinationPlace,
+  customRoutePlan,
+  isCalculatingCustomRoute,
+  customRouteError,
+  avoidFloodsOnCustomRoute,
+  focusTarget,
   onToggleFloodPlacementMode,
   onFloodActiveRoute,
   onClearAllFloods,
@@ -87,6 +120,14 @@ export function MapWorkspace({
   onTogglePlay,
   onChangeSpeed,
   onResetSimulation,
+  onLocateUser,
+  onFocusPlace,
+  onSelectSource,
+  onSelectDestination,
+  onToggleAvoidFloods,
+  onCalculateCustomRoute,
+  onClearCustomRoute,
+  onPlaceFloodAtLocation,
 }: MapWorkspaceProps) {
   const activeVehiclesCount = vehicles.filter((v) => v.status !== 'idle').length;
   const pendingCount = requests.filter((r) => r.status === 'pending').length;
@@ -329,7 +370,7 @@ export function MapWorkspace({
               <p className="text-xs text-[#9E9E9E]">
                 {floodPlacementMode
                   ? 'Flood placement mode active — click anywhere on the map to place a 1.3 km flood zone, or click an existing red zone to remove it.'
-                  : 'White solid routes are active safe paths; dashed lines show previous invalidated routes.'}
+                  : 'OpenStreetMap dark basemap with OSRM road routes; solid white shows active safe paths and dashed lines show previous invalidated routes.'}
               </p>
             </div>
             {isReplanning && (
@@ -345,9 +386,15 @@ export function MapWorkspace({
             latestReroute={latestReroute}
             floodPlacementMode={floodPlacementMode}
             selectedVehicleId={selectedVehicleId}
+            userLocation={userLocation}
+            searchedLocation={searchedLocation}
+            customRoutePlan={customRoutePlan}
+            focusTarget={focusTarget}
             onSelectVehicle={onSelectVehicle}
             onMapClickPlaceOrRemoveFlood={onMapClickPlaceOrRemoveFlood}
             onRemoveFloodZone={onRemoveFloodZone}
+            onSelectPlaceAsSource={(place) => onSelectSource(place)}
+            onSelectPlaceAsDestination={(place) => onSelectDestination(place)}
           />
         </div>
 
@@ -422,7 +469,7 @@ export function MapWorkspace({
                   Ready to demonstrate live rerouting
                 </p>
                 <p className="text-xs leading-relaxed text-[#9E9E9E]">
-                  Press <strong className="text-[#E6E6E6]">Flood active route</strong> above or drop a stock level before pickup in the Stock tab. The invalidated route will appear dashed while the safe detour renders solid white.
+                  Press <strong className="text-[#E6E6E6]">Flood active route</strong> above or drop a stock level before pickup in the Stock tab. The invalidated route will appear dashed while the safe OSRM detour renders solid white.
                 </p>
               </div>
             )}
@@ -467,6 +514,29 @@ export function MapWorkspace({
           </div>
         </div>
       </div>
+
+      {/* Nominatim Search, Current Location & OSRM Source-Destination Route Explorer */}
+      <LocationRoutePanel
+        suppliers={suppliers}
+        camps={camps}
+        userLocation={userLocation}
+        isLocatingUser={isLocatingUser}
+        locationError={locationError}
+        sourcePlace={sourcePlace}
+        destinationPlace={destinationPlace}
+        customRoutePlan={customRoutePlan}
+        isCalculatingCustomRoute={isCalculatingCustomRoute}
+        customRouteError={customRouteError}
+        avoidFloodsOnCustomRoute={avoidFloodsOnCustomRoute}
+        onLocateUser={onLocateUser}
+        onFocusPlace={onFocusPlace}
+        onSelectSource={onSelectSource}
+        onSelectDestination={onSelectDestination}
+        onToggleAvoidFloods={onToggleAvoidFloods}
+        onCalculateCustomRoute={onCalculateCustomRoute}
+        onClearCustomRoute={onClearCustomRoute}
+        onPlaceFloodAtLocation={onPlaceFloodAtLocation}
+      />
 
       {/* Fleet Telemetry Strip — Vehicle Tracking (Simulated GPS) */}
       <div className="space-y-3">

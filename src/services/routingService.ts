@@ -85,7 +85,7 @@ export class LocalCorridorRouteProvider implements RouteProvider {
 
 /**
  * Production browser route provider calling the Express `/api/routes` proxy
- * (which queries Google Routes API with server-side caching and rate limiting).
+ * (which queries the configured OSRM routing service with server-side caching and rate limiting).
  */
 export class ApiRouteProvider implements RouteProvider {
   private readonly fallback = new LocalCorridorRouteProvider();

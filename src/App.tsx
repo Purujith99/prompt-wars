@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  CustomRoutePlan,
   DashboardTab,
   FloodZone,
+  GeocodedPlace,
   ItemId,
   LatLng,
   RerouteHighlight,
@@ -22,12 +24,14 @@ import {
   replanForFloodZones,
   replanForStockChange,
 } from './agents/coordinatorAgent.ts';
+import { findFastestSafeRoute } from './agents/routeAgent.ts';
 import { evaluateWeatherConditions } from './agents/weatherAgent.ts';
 import {
   haversineMeters,
   interpolateAlongPath,
   resolveHyderabadArea,
 } from './services/geometry.ts';
+import { reverseGeocodeCoordinate } from './services/geocodingService.ts';
 import { defaultLocationService } from './services/locationService.ts';
 import { defaultRouteProvider } from './services/routingService.ts';
 import { fetchHyderabadWeather } from './services/weatherService.ts';
@@ -66,6 +70,23 @@ export default function App() {
   const [isReplanning, setIsReplanning] = useState(false);
   const [isRefreshingWeather, setIsRefreshingWeather] = useState(false);
   const [isLoadingAdvice, setIsLoadingAdvice] = useState(false);
+
+  // Location search, current browser GPS, and custom OSRM route explorer state
+  const [userLocation, setUserLocation] = useState<GeocodedPlace | null>(null);
+  const [isLocatingUser, setIsLocatingUser] = useState(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [searchedLocation, setSearchedLocation] = useState<GeocodedPlace | null>(null);
+  const [sourcePlace, setSourcePlace] = useState<GeocodedPlace | null>(null);
+  const [destinationPlace, setDestinationPlace] = useState<GeocodedPlace | null>(null);
+  const [customRoutePlan, setCustomRoutePlan] = useState<CustomRoutePlan | null>(null);
+  const [isCalculatingCustomRoute, setIsCalculatingCustomRoute] = useState(false);
+  const [customRouteError, setCustomRouteError] = useState<string | null>(null);
+  const [avoidFloodsOnCustomRoute, setAvoidFloodsOnCustomRoute] = useState(true);
+  const [focusTarget, setFocusTarget] = useState<{
+    center: LatLng;
+    zoom?: number;
+    key: number;
+  } | null>(null);
 
   const stateRef = useRef<SimulationState>(simState);
   stateRef.current = simState;
@@ -170,7 +191,6 @@ export default function App() {
         defaultLocationService,
         nowIso,
       );
-      // Advance 12% along initial routes so vehicles are visibly mid-corridor on load
       const moving = await advanceSimulationStep(
         dispatched,
         90,
@@ -317,7 +337,6 @@ export default function App() {
       preferred ?? current.vehicles.find((v) => v.status !== 'idle' && v.activeRoute);
     if (!target || !target.activeRoute) return;
 
-    // Place flood zone strictly ahead of the vehicle on its active route (never on top of its current GPS)
     const aheadProgress = Math.min(0.82, Math.max(target.telemetry.progress + 0.35, 0.52));
     const floodCenter = interpolateAlongPath(target.activeRoute.path, aheadProgress);
     const area = resolveHyderabadArea(floodCenter);
@@ -333,6 +352,126 @@ export default function App() {
 
     void applyFloodZoneUpdate([...current.floodZones, newZone]);
   }, [applyFloodZoneUpdate, selectedVehicleId]);
+
+  const handleLocateUser = useCallback(() => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setLocationError('Geolocation is not supported in this browser.');
+      return;
+    }
+
+    setIsLocatingUser(true);
+    setLocationError(null);
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const coord: LatLng = {
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
+        };
+
+        void reverseGeocodeCoordinate(coord)
+          .then((resolved) => {
+            const place: GeocodedPlace = {
+              ...resolved,
+              id: 'user-current-location',
+              shortName: `My Location (${resolved.shortName})`,
+              source: 'browser-gps',
+            };
+            setUserLocation(place);
+            setFocusTarget({ center: coord, zoom: 13, key: Date.now() });
+            setSimState((prev) => ({
+              ...prev,
+              lastAnnouncement: `Located current position near ${resolved.shortName}.`,
+            }));
+          })
+          .finally(() => {
+            setIsLocatingUser(false);
+          });
+      },
+      (err) => {
+        setIsLocatingUser(false);
+        const msg =
+          err.code === err.PERMISSION_DENIED
+            ? 'Location permission was denied. Enable browser location access or search Hyderabad places manually.'
+            : 'Unable to determine your current location right now.';
+        setLocationError(msg);
+      },
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 },
+    );
+  }, []);
+
+  const handleFocusPlace = useCallback((place: GeocodedPlace) => {
+    setSearchedLocation(place);
+    setFocusTarget({ center: { lat: place.lat, lng: place.lng }, zoom: 14, key: Date.now() });
+  }, []);
+
+  const handlePlaceFloodAtLocation = useCallback(
+    (place: GeocodedPlace) => {
+      const newZone: FloodZone = {
+        id: `flood-search-${Date.now()}`,
+        label: `${place.shortName} Flood`,
+        center: { lat: place.lat, lng: place.lng },
+        radiusMeters: 1300,
+        createdAt: new Date().toISOString(),
+        source: 'map-click',
+      };
+      setFocusTarget({ center: { lat: place.lat, lng: place.lng }, zoom: 13, key: Date.now() });
+      void applyFloodZoneUpdate([...stateRef.current.floodZones, newZone]);
+    },
+    [applyFloodZoneUpdate],
+  );
+
+  const handleCalculateCustomRoute = useCallback(async () => {
+    if (!sourcePlace || !destinationPlace) {
+      setCustomRouteError('Select both a source and destination to calculate a road route.');
+      return;
+    }
+
+    if (sourcePlace.id === destinationPlace.id) {
+      setCustomRouteError('Source and destination must be different locations.');
+      return;
+    }
+
+    setIsCalculatingCustomRoute(true);
+    setCustomRouteError(null);
+    try {
+      const origin: LatLng = { lat: sourcePlace.lat, lng: sourcePlace.lng };
+      const destination: LatLng = { lat: destinationPlace.lat, lng: destinationPlace.lng };
+      const zonesToAvoid = avoidFloodsOnCustomRoute ? stateRef.current.floodZones : [];
+
+      const decision = await findFastestSafeRoute(
+        origin,
+        destination,
+        zonesToAvoid,
+        defaultRouteProvider,
+      );
+
+      if (!decision.route) {
+        setCustomRoutePlan(null);
+        setCustomRouteError(decision.reason);
+        return;
+      }
+
+      const plan: CustomRoutePlan = {
+        sourcePlace,
+        destinationPlace,
+        route: decision.route,
+        avoidedFloodZones: avoidFloodsOnCustomRoute && zonesToAvoid.length > 0,
+        warningNote: decision.usedDetourWaypoint
+          ? 'Detour computed around active flood zones.'
+          : undefined,
+      };
+      setCustomRoutePlan(plan);
+      setSimState((prev) => ({
+        ...prev,
+        lastAnnouncement: `Road route ready: ${sourcePlace.shortName} to ${destinationPlace.shortName} (${(decision.route!.distanceMeters / 1000).toFixed(1)} km, ${Math.max(1, Math.round(decision.route!.durationSeconds / 60))} min).`,
+      }));
+    } catch {
+      setCustomRouteError('Unable to compute an OSRM route right now. Please retry.');
+    } finally {
+      setIsCalculatingCustomRoute(false);
+    }
+  }, [sourcePlace, destinationPlace, avoidFloodsOnCustomRoute]);
 
   const handleCreateRequest = useCallback(
     async (params: {
@@ -411,6 +550,8 @@ export default function App() {
 
   const handleResetSimulation = useCallback(() => {
     setFloodPlacementMode(false);
+    setCustomRoutePlan(null);
+    setCustomRouteError(null);
     void initializeScenario();
   }, [initializeScenario]);
 
@@ -467,6 +608,17 @@ export default function App() {
             isPlaying={isPlaying}
             speedMultiplier={speedMultiplier}
             isReplanning={isReplanning}
+            userLocation={userLocation}
+            isLocatingUser={isLocatingUser}
+            locationError={locationError}
+            searchedLocation={searchedLocation}
+            sourcePlace={sourcePlace}
+            destinationPlace={destinationPlace}
+            customRoutePlan={customRoutePlan}
+            isCalculatingCustomRoute={isCalculatingCustomRoute}
+            customRouteError={customRouteError}
+            avoidFloodsOnCustomRoute={avoidFloodsOnCustomRoute}
+            focusTarget={focusTarget}
             onToggleFloodPlacementMode={() => setFloodPlacementMode((v) => !v)}
             onFloodActiveRoute={handleFloodActiveRoute}
             onClearAllFloods={() => void applyFloodZoneUpdate([])}
@@ -476,6 +628,17 @@ export default function App() {
             onTogglePlay={() => setIsPlaying((p) => !p)}
             onChangeSpeed={setSpeedMultiplier}
             onResetSimulation={handleResetSimulation}
+            onLocateUser={handleLocateUser}
+            onFocusPlace={handleFocusPlace}
+            onSelectSource={setSourcePlace}
+            onSelectDestination={setDestinationPlace}
+            onToggleAvoidFloods={() => setAvoidFloodsOnCustomRoute((v) => !v)}
+            onCalculateCustomRoute={() => void handleCalculateCustomRoute()}
+            onClearCustomRoute={() => {
+              setCustomRoutePlan(null);
+              setCustomRouteError(null);
+            }}
+            onPlaceFloodAtLocation={handlePlaceFloodAtLocation}
           />
         )}
 

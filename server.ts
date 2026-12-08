@@ -11,6 +11,10 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const HYDERABAD_CENTER = { lat: 17.385, lng: 78.4867 };
+const PUBLIC_API_USER_AGENT = 'ReliefSwarm-Hyderabad-Logistics/1.0 (+https://openstreetmap.org/copyright)';
+
+const DEFAULT_OSRM_BASE_URL = 'https://router.project-osrm.org';
+const DEFAULT_NOMINATIM_BASE_URL = 'https://nominatim.openstreetmap.org';
 
 interface LatLng {
   lat: number;
@@ -23,7 +27,17 @@ interface RouteCandidatePayload {
   path: LatLng[];
   distanceMeters: number;
   durationSeconds: number;
-  source: 'google-routes' | 'corridor-fallback';
+  source: 'osrm' | 'corridor-fallback';
+}
+
+interface GeocodedPlacePayload {
+  id: string;
+  shortName: string;
+  displayName: string;
+  lat: number;
+  lng: number;
+  category: string;
+  source: 'nominatim';
 }
 
 interface CacheEntry<T> {
@@ -33,9 +47,75 @@ interface CacheEntry<T> {
 
 const weatherCache: { entry: CacheEntry<unknown> | null } = { entry: null };
 const routeCache = new Map<string, CacheEntry<RouteCandidatePayload[]>>();
+const geocodeSearchCache = new Map<string, CacheEntry<GeocodedPlacePayload[]>>();
+const geocodeReverseCache = new Map<string, CacheEntry<GeocodedPlacePayload>>();
+
 const MAX_ROUTE_CACHE = 400;
+const MAX_GEOCODE_CACHE = 300;
 const WEATHER_TTL_MS = 5 * 60 * 1000;
 const ROUTE_TTL_MS = 10 * 60 * 1000;
+const GEOCODE_TTL_MS = 15 * 60 * 1000;
+
+// Enforce Nominatim public API usage policy (<= 1 request per second)
+let nominatimQueueTail: Promise<void> = Promise.resolve();
+let lastNominatimRequestAt = 0;
+
+function scheduleNominatimSlot<T>(task: () => Promise<T>): Promise<T> {
+  const run = nominatimQueueTail.then(async () => {
+    const now = Date.now();
+    const waitMs = Math.max(0, 1100 - (now - lastNominatimRequestAt));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    lastNominatimRequestAt = Date.now();
+    return task();
+  });
+  nominatimQueueTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function isBlockedHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower === '0.0.0.0' ||
+    lower === '169.254.169.254' ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (/^10\./.test(lower) || /^192\.168\./.test(lower) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+function resolveConfiguredEndpoint(envValue: string | undefined, fallbackUrl: string): string {
+  if (!envValue || !envValue.trim()) return fallbackUrl;
+  try {
+    const parsed = new URL(envValue.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return fallbackUrl;
+    }
+    if (isBlockedHost(parsed.hostname)) {
+      return fallbackUrl;
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return fallbackUrl;
+  }
+}
+
+const OSRM_BASE_URL = resolveConfiguredEndpoint(process.env.OSRM_BASE_URL, DEFAULT_OSRM_BASE_URL);
+const NOMINATIM_BASE_URL = resolveConfiguredEndpoint(
+  process.env.NOMINATIM_BASE_URL,
+  DEFAULT_NOMINATIM_BASE_URL,
+);
 
 function createRateLimiter(maxRequests: number, windowMs: number) {
   const hits = new Map<string, { count: number; resetAt: number }>();
@@ -94,40 +174,6 @@ function isConfiguredSecret(value: string | undefined): value is string {
   return trimmed.length > 8 && !trimmed.startsWith('MY_');
 }
 
-function decodeEncodedPolyline(encoded: string): LatLng[] {
-  const points: LatLng[] = [];
-  let index = 0;
-  let lat = 0;
-  let lng = 0;
-
-  while (index < encoded.length) {
-    let result = 0;
-    let shift = 0;
-    let byte = 0;
-    do {
-      byte = encoded.charCodeAt(index++) - 63;
-      result |= (byte & 0x1f) << shift;
-      shift += 5;
-    } while (byte >= 0x20 && index < encoded.length);
-    const dLat = result & 1 ? ~(result >> 1) : result >> 1;
-    lat += dLat;
-
-    result = 0;
-    shift = 0;
-    do {
-      byte = encoded.charCodeAt(index++) - 63;
-      result |= (byte & 0x1f) << shift;
-      shift += 5;
-    } while (byte >= 0x20 && index < encoded.length);
-    const dLng = result & 1 ? ~(result >> 1) : result >> 1;
-    lng += dLng;
-
-    points.push({ lat: lat / 1e5, lng: lng / 1e5 });
-  }
-
-  return points;
-}
-
 function haversineMeters(a: LatLng, b: LatLng): number {
   const R = 6371000;
   const toRad = (deg: number) => (deg * Math.PI) / 180;
@@ -153,7 +199,6 @@ function sampleArcPath(start: LatLng, end: LatLng, offsetFactor: number, segment
   const dLat = end.lat - start.lat;
   const dLng = end.lng - start.lng;
   const len = Math.hypot(dLat, dLng) || 0.0001;
-  // Perpendicular unit vector scaled by arc bow factor
   const perpLat = -dLng / len;
   const perpLng = dLat / len;
   const bow = Math.min(0.055, Math.max(0.008, len * Math.abs(offsetFactor))) * Math.sign(offsetFactor);
@@ -162,8 +207,8 @@ function sampleArcPath(start: LatLng, end: LatLng, offsetFactor: number, segment
   for (let i = 0; i <= segments; i++) {
     const t = i / segments;
     const wave = Math.sin(Math.PI * t);
-    // Add deterministic road-grid inflection for realistic urban routing feel
-    const micro = Math.sin(Math.PI * 3 * t) * 0.0012 * (offsetFactor === 0 ? 1 : Math.sign(offsetFactor));
+    const micro =
+      Math.sin(Math.PI * 3 * t) * 0.0012 * (offsetFactor === 0 ? 1 : Math.sign(offsetFactor));
     pts.push({
       lat: Number((start.lat + dLat * t + perpLat * (bow * wave + micro)).toFixed(6)),
       lng: Number((start.lng + dLng * t + perpLng * (bow * wave + micro)).toFixed(6)),
@@ -183,7 +228,7 @@ function buildCorridorFallbackRoutes(
   destination: LatLng,
   viaWaypoint?: LatLng,
 ): RouteCandidatePayload[] {
-  const urbanSpeedMps = 7.8; // ~28 km/h flood-cautious urban relief speed
+  const urbanSpeedMps = 7.8; // Static road-speed estimate (no simulated live traffic)
 
   if (viaWaypoint) {
     const viaPath = buildViaPath(origin, viaWaypoint, destination);
@@ -244,12 +289,6 @@ function describeWmoCode(code: number): string {
   return map[code] ?? 'Monsoon cloud cover';
 }
 
-function parseDurationSeconds(durationStr: unknown): number {
-  if (typeof durationStr !== 'string') return 600;
-  const match = durationStr.match(/^(\d+(?:\.\d+)?)s$/);
-  return match ? Math.max(60, Math.round(Number(match[1]))) : 600;
-}
-
 function getGeminiClient(): GoogleGenAI | null {
   const key = process.env.GEMINI_API_KEY;
   if (!isConfiguredSecret(key)) return null;
@@ -301,12 +340,18 @@ function buildRouteCacheKey(origin: LatLng, destination: LatLng, viaWaypoint?: L
   return `${o}|${d}|${v}`;
 }
 
-function setRouteCache(key: string, value: RouteCandidatePayload[]): void {
-  if (routeCache.size >= MAX_ROUTE_CACHE) {
-    const oldestKey = routeCache.keys().next().value;
-    if (oldestKey) routeCache.delete(oldestKey);
+function setBoundedCache<T>(
+  cache: Map<string, CacheEntry<T>>,
+  maxSize: number,
+  key: string,
+  value: T,
+  ttlMs: number,
+): void {
+  if (cache.size >= maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey) cache.delete(oldestKey);
   }
-  routeCache.set(key, { value, expiresAt: Date.now() + ROUTE_TTL_MS });
+  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
 }
 
 async function startServer(): Promise<void> {
@@ -315,6 +360,7 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '64kb' }));
 
   const generalApiLimiter = createRateLimiter(120, 60_000);
+  const geocodeLimiter = createRateLimiter(25, 60_000);
   const aiApiLimiter = createRateLimiter(30, 60_000);
 
   app.use('/api', generalApiLimiter);
@@ -323,7 +369,10 @@ async function startServer(): Promise<void> {
     res.json({
       status: 'ok',
       city: 'Hyderabad',
-      routesApiConfigured: isConfiguredSecret(process.env.GOOGLE_ROUTES_API_KEY),
+      routingProvider: 'osrm',
+      geocoder: 'nominatim',
+      osrmBaseUrl: OSRM_BASE_URL,
+      nominatimBaseUrl: NOMINATIM_BASE_URL,
       geminiConfigured: isConfiguredSecret(process.env.GEMINI_API_KEY),
     });
   });
@@ -343,7 +392,10 @@ async function startServer(): Promise<void> {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);
-      const upstream = await fetch(url, { signal: controller.signal });
+      const upstream = await fetch(url, {
+        headers: { 'User-Agent': PUBLIC_API_USER_AGENT },
+        signal: controller.signal,
+      });
       clearTimeout(timer);
 
       if (!upstream.ok) {
@@ -406,6 +458,7 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Road-based routing via configurable OSRM endpoint (free, open-source, no API keys, no simulated traffic)
   app.post('/api/routes', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>;
     const origin = body?.origin;
@@ -430,92 +483,278 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const routesKey = process.env.GOOGLE_ROUTES_API_KEY;
-    if (isConfiguredSecret(routesKey)) {
-      try {
-        const googleBody: Record<string, unknown> = {
-          origin: {
-            location: { latLng: { latitude: origin.lat, longitude: origin.lng } },
-          },
-          destination: {
-            location: { latLng: { latitude: destination.lat, longitude: destination.lng } },
-          },
-          travelMode: 'DRIVE',
-          routingPreference: 'TRAFFIC_AWARE',
-          computeAlternativeRoutes: !validVia,
+    const coordsList = validVia
+      ? [origin, validVia, destination]
+      : [origin, destination];
+    const coordsPath = coordsList
+      .map((pt) => `${pt.lng.toFixed(6)},${pt.lat.toFixed(6)}`)
+      .join(';');
+    const osrmUrl =
+      `${OSRM_BASE_URL}/route/v1/driving/${coordsPath}` +
+      `?alternatives=${validVia ? 'false' : '3'}&overview=full&geometries=geojson&steps=false`;
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const upstream = await fetch(osrmUrl, {
+        headers: {
+          'User-Agent': PUBLIC_API_USER_AGENT,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      // Respect public OSRM usage limits: never auto-retry 429 or 4xx errors
+      if (upstream.ok) {
+        const data = (await upstream.json()) as {
+          code?: string;
+          routes?: Array<{
+            distance?: number;
+            duration?: number;
+            legs?: Array<{ summary?: string }>;
+            geometry?: {
+              type?: string;
+              coordinates?: Array<[number, number]>;
+            };
+          }>;
         };
 
-        if (validVia) {
-          googleBody.intermediates = [
-            {
-              location: { latLng: { latitude: validVia.lat, longitude: validVia.lng } },
-              via: true,
-            },
-          ];
-        }
-
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 7000);
-        const upstream = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Goog-Api-Key': routesKey.trim(),
-            'X-Goog-FieldMask':
-              'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.routeLabels,routes.description',
-          },
-          body: JSON.stringify(googleBody),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-
-        // Halt immediately on 400, 403, 429 without automatic retry
-        if (upstream.ok) {
-          const data = (await upstream.json()) as {
-            routes?: Array<{
-              distanceMeters?: number;
-              duration?: string;
-              description?: string;
-              routeLabels?: string[];
-              polyline?: { encodedPolyline?: string };
-            }>;
-          };
-
-          const parsed: RouteCandidatePayload[] = (data.routes ?? [])
+        if (data.code === 'Ok' && Array.isArray(data.routes)) {
+          const parsed: RouteCandidatePayload[] = data.routes
             .map((route, idx): RouteCandidatePayload | null => {
-              const encoded = route.polyline?.encodedPolyline;
-              if (!encoded) return null;
-              const decoded = decodeEncodedPolyline(encoded);
-              if (decoded.length < 2) return null;
+              const rawCoords = route.geometry?.coordinates;
+              if (!Array.isArray(rawCoords) || rawCoords.length < 2) return null;
+
+              const pathPts: LatLng[] = rawCoords
+                .filter(
+                  (pair): pair is [number, number] =>
+                    Array.isArray(pair) &&
+                    pair.length >= 2 &&
+                    Number.isFinite(pair[0]) &&
+                    Number.isFinite(pair[1]),
+                )
+                .map(([lng, lat]) => ({ lat, lng }));
+
+              if (pathPts.length < 2) return null;
+
+              const summary = (route.legs ?? [])
+                .map((leg) => leg.summary?.trim())
+                .filter((s): s is string => Boolean(s))
+                .join(' / ');
+
               return {
-                id: `google-route-${idx}`,
+                id: `osrm-route-${idx}`,
                 label:
-                  route.description ||
-                  (route.routeLabels?.includes('DEFAULT_ROUTE')
-                    ? 'Primary Google route'
-                    : `Alternative Google route ${idx + 1}`),
-                path: decoded,
-                distanceMeters: Math.max(100, Math.round(route.distanceMeters ?? pathLengthMeters(decoded))),
-                durationSeconds: parseDurationSeconds(route.duration),
-                source: 'google-routes',
+                  summary ||
+                  (validVia
+                    ? 'OSRM road detour'
+                    : idx === 0
+                      ? 'OSRM primary road route'
+                      : `OSRM alternative road route ${idx + 1}`),
+                path: pathPts,
+                distanceMeters: Math.max(
+                  100,
+                  Math.round(route.distance ?? pathLengthMeters(pathPts)),
+                ),
+                durationSeconds: Math.max(60, Math.round(route.duration ?? 600)),
+                source: 'osrm',
               };
             })
             .filter((item): item is RouteCandidatePayload => item !== null);
 
           if (parsed.length > 0) {
-            setRouteCache(cacheKey, parsed);
+            setBoundedCache(routeCache, MAX_ROUTE_CACHE, cacheKey, parsed, ROUTE_TTL_MS);
             res.json({ routes: parsed, cached: false });
             return;
           }
         }
-      } catch {
-        // Fall through cleanly to deterministic corridor fallback
       }
+    } catch {
+      // Fall through cleanly to deterministic corridor fallback
     }
 
     const fallbackRoutes = buildCorridorFallbackRoutes(origin, destination, validVia);
-    setRouteCache(cacheKey, fallbackRoutes);
-    res.json({ routes: fallbackRoutes, cached: false });
+    setBoundedCache(routeCache, MAX_ROUTE_CACHE, cacheKey, fallbackRoutes, ROUTE_TTL_MS);
+    res.json({ routes: fallbackRoutes, cached: false, fallbackNotice: 'OSRM unreachable; using corridor fallback.' });
+  });
+
+  // Location search via configurable Nominatim endpoint (1 req/s throttled + cached)
+  app.get('/api/geocode/search', geocodeLimiter, async (req: Request, res: Response) => {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (rawQuery.length < 2 || rawQuery.length > 120) {
+      res.status(400).json({ error: 'Search query must be between 2 and 120 characters.' });
+      return;
+    }
+
+    const cacheKey = rawQuery.toLowerCase();
+    const cached = geocodeSearchCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      res.json({ results: cached.value, cached: true });
+      return;
+    }
+
+    const searchParams = new URLSearchParams({
+      q: `${rawQuery}, Hyderabad, Telangana, India`,
+      format: 'jsonv2',
+      addressdetails: '1',
+      limit: '5',
+      viewbox: '78.28,17.58,78.68,17.22',
+      bounded: '0',
+    });
+
+    const url = `${NOMINATIM_BASE_URL}/search?${searchParams.toString()}`;
+
+    try {
+      const results = await scheduleNominatimSlot(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        const upstream = await fetch(url, {
+          headers: {
+            'User-Agent': PUBLIC_API_USER_AGENT,
+            Accept: 'application/json',
+            'Accept-Language': 'en',
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        if (upstream.status === 429) {
+          throw new Error('RATE_LIMITED');
+        }
+        if (!upstream.ok) {
+          throw new Error(`Nominatim HTTP ${upstream.status}`);
+        }
+
+        const rawList = (await upstream.json()) as Array<{
+          place_id?: number | string;
+          display_name?: string;
+          name?: string;
+          lat?: string;
+          lon?: string;
+          type?: string;
+          category?: string;
+        }>;
+
+        return rawList
+          .map((item, idx): GeocodedPlacePayload | null => {
+            const lat = Number(item.lat);
+            const lng = Number(item.lon);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+            const displayName = (item.display_name ?? rawQuery).trim();
+            const shortName =
+              (item.name && item.name.trim()) ||
+              displayName.split(',')[0]?.trim() ||
+              rawQuery;
+
+            return {
+              id: `nom-${item.place_id ?? idx}`,
+              shortName,
+              displayName,
+              lat,
+              lng,
+              category: item.type || item.category || 'place',
+              source: 'nominatim',
+            };
+          })
+          .filter((entry): entry is GeocodedPlacePayload => entry !== null);
+      });
+
+      setBoundedCache(geocodeSearchCache, MAX_GEOCODE_CACHE, cacheKey, results, GEOCODE_TTL_MS);
+      res.json({ results, cached: false });
+    } catch (err) {
+      const isRateLimit = err instanceof Error && err.message === 'RATE_LIMITED';
+      res.status(isRateLimit ? 429 : 502).json({
+        error: isRateLimit
+          ? 'OpenStreetMap Nominatim rate limit reached. Please wait a few seconds.'
+          : 'Unable to reach Nominatim location search right now.',
+        results: [],
+      });
+    }
+  });
+
+  // Reverse geocoding via configurable Nominatim endpoint (1 req/s throttled + cached)
+  app.get('/api/geocode/reverse', geocodeLimiter, async (req: Request, res: Response) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!isValidLatLng({ lat, lng })) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+      return;
+    }
+
+    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    const cached = geocodeReverseCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      res.json({ place: cached.value, cached: true });
+      return;
+    }
+
+    const searchParams = new URLSearchParams({
+      lat: lat.toFixed(6),
+      lon: lng.toFixed(6),
+      format: 'jsonv2',
+      zoom: '16',
+    });
+    const url = `${NOMINATIM_BASE_URL}/reverse?${searchParams.toString()}`;
+
+    try {
+      const place = await scheduleNominatimSlot(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
+        const upstream = await fetch(url, {
+          headers: {
+            'User-Agent': PUBLIC_API_USER_AGENT,
+            Accept: 'application/json',
+            'Accept-Language': 'en',
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        if (!upstream.ok) {
+          throw new Error(`Nominatim reverse HTTP ${upstream.status}`);
+        }
+
+        const data = (await upstream.json()) as {
+          place_id?: number | string;
+          display_name?: string;
+          name?: string;
+          address?: {
+            suburb?: string;
+            neighbourhood?: string;
+            road?: string;
+            city_district?: string;
+            city?: string;
+          };
+        };
+
+        const shortName =
+          data.address?.suburb ||
+          data.address?.neighbourhood ||
+          data.address?.road ||
+          data.name ||
+          data.display_name?.split(',')[0] ||
+          'Selected Location';
+
+        return {
+          id: `nom-rev-${data.place_id ?? cacheKey}`,
+          shortName: shortName.trim(),
+          displayName: (data.display_name ?? shortName).trim(),
+          lat,
+          lng,
+          category: 'reverse',
+          source: 'nominatim' as const,
+        };
+      });
+
+      setBoundedCache(geocodeReverseCache, MAX_GEOCODE_CACHE, cacheKey, place, GEOCODE_TTL_MS);
+      res.json({ place, cached: false });
+    } catch {
+      res.status(502).json({
+        error: 'Unable to reverse geocode coordinates right now.',
+        place: null,
+      });
+    }
   });
 
   app.post('/api/explain', aiApiLimiter, async (req: Request, res: Response) => {

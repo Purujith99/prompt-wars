@@ -53,8 +53,26 @@ export interface RouteCandidate {
   path: LatLng[];
   distanceMeters: number;
   durationSeconds: number;
-  source: 'google-routes' | 'corridor-fallback';
+  source: 'osrm' | 'corridor-fallback';
   detourWaypoint?: LatLng;
+}
+
+export interface GeocodedPlace {
+  id: string;
+  shortName: string;
+  displayName: string;
+  lat: number;
+  lng: number;
+  category: string;
+  source: 'nominatim' | 'preset' | 'browser-gps';
+}
+
+export interface CustomRoutePlan {
+  sourcePlace: GeocodedPlace;
+  destinationPlace: GeocodedPlace;
+  route: RouteCandidate;
+  avoidedFloodZones: boolean;
+  warningNote?: string;
 }
 
 export interface RouteLegPlan {
