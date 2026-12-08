@@ -42,20 +42,18 @@ interface HyderabadMapProps {
   onSelectPlaceAsDestination: (place: GeocodedPlace) => void;
 }
 
-const DEFAULT_DARK_TILE_URL =
-  'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
-const DEFAULT_DARK_ATTRIBUTION =
-  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>';
+const DEFAULT_OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const DEFAULT_OSM_ATTRIBUTION =
+  '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
-const FALLBACK_OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-const FALLBACK_OSM_ATTRIBUTION =
-  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+const FALLBACK_OSM_TILE_URL = DEFAULT_OSM_TILE_URL;
+const FALLBACK_OSM_ATTRIBUTION = DEFAULT_OSM_ATTRIBUTION;
 
 const CONFIGURED_TILE_URL =
-  (import.meta.env.VITE_OSM_TILE_URL as string | undefined)?.trim() || DEFAULT_DARK_TILE_URL;
+  (import.meta.env.VITE_OSM_TILE_URL as string | undefined)?.trim() || DEFAULT_OSM_TILE_URL;
 const CONFIGURED_TILE_ATTRIBUTION =
   (import.meta.env.VITE_OSM_TILE_ATTRIBUTION as string | undefined)?.trim() ||
-  DEFAULT_DARK_ATTRIBUTION;
+  DEFAULT_OSM_ATTRIBUTION;
 
 function escapeHtml(text: string): string {
   return text

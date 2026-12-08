@@ -101,8 +101,8 @@ The app works immediately out of the box with no `.env` file. To point at self-h
 | --- | --- | --- |
 | `OSRM_BASE_URL` | `https://router.project-osrm.org` | Configurable OSRM routing server base URL (server-side). |
 | `NOMINATIM_BASE_URL` | `https://nominatim.openstreetmap.org` | Configurable Nominatim geocoding server base URL (server-side). |
-| `VITE_OSM_TILE_URL` | `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png` | Configurable OpenStreetMap dark tile URL template (browser). |
-| `VITE_OSM_TILE_ATTRIBUTION` | `&copy; OpenStreetMap contributors &copy; CARTO` | Tile attribution string displayed on the map. |
+| `VITE_OSM_TILE_URL` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` | Configurable OpenStreetMap tile URL template (browser). |
+| `VITE_OSM_TILE_ATTRIBUTION` | `© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors` | Tile attribution string displayed on the map. |
 | `GEMINI_API_KEY` | *(optional)* | Server-side secret for Gemini short dispatch explanations & priority advice; deterministic fallback runs automatically when unset. |
 
 ### 3. Public API Usage Policy Compliance
