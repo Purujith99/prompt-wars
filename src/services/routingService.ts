@@ -83,13 +83,18 @@ export class LocalCorridorRouteProvider implements RouteProvider {
   }
 }
 
+const PUBLIC_OSRM_BASE = 'https://router.project-osrm.org';
+
 /**
  * Production browser route provider calling the Express `/api/routes` proxy
- * (which queries the configured OSRM routing service with server-side caching and rate limiting).
+ * (and falling back to direct browser OSRM if the proxy is unavailable or throttled).
  */
 export class ApiRouteProvider implements RouteProvider {
   private readonly fallback = new LocalCorridorRouteProvider();
   private readonly clientCache = new Map<string, { routes: RouteCandidate[]; expiresAt: number }>();
+  private readonly inFlight = new Map<string, Promise<RouteCandidate[]>>();
+  private directQueueTail: Promise<void> = Promise.resolve();
+  private lastDirectAt = 0;
 
   private cacheKey(q: RouteQuery): string {
     const o = `${q.origin.lat.toFixed(4)},${q.origin.lng.toFixed(4)}`;
@@ -100,6 +105,99 @@ export class ApiRouteProvider implements RouteProvider {
     return `${o}|${d}|${v}`;
   }
 
+  private scheduleDirectOsrm<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.directQueueTail.then(async () => {
+      const waitMs = Math.max(0, 120 - (Date.now() - this.lastDirectAt));
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      this.lastDirectAt = Date.now();
+      return task();
+    });
+    this.directQueueTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async fetchDirectOsrm(query: RouteQuery): Promise<RouteCandidate[] | null> {
+    const coords = query.viaWaypoint
+      ? [query.origin, query.viaWaypoint, query.destination]
+      : [query.origin, query.destination];
+    const coordsPath = coords.map((pt) => `${pt.lng.toFixed(6)},${pt.lat.toFixed(6)}`).join(';');
+    const url =
+      `${PUBLIC_OSRM_BASE}/route/v1/driving/${coordsPath}` +
+      `?alternatives=${query.viaWaypoint ? 'false' : '3'}&overview=full&geometries=geojson&steps=false`;
+
+    return this.scheduleDirectOsrm(async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) return null;
+
+        const data = (await res.json()) as {
+          code?: string;
+          routes?: Array<{
+            distance?: number;
+            duration?: number;
+            legs?: Array<{ summary?: string }>;
+            geometry?: { coordinates?: Array<[number, number]> };
+          }>;
+        };
+
+        if (data.code !== 'Ok' || !Array.isArray(data.routes)) return null;
+
+        const parsed: RouteCandidate[] = [];
+        data.routes.forEach((route, idx) => {
+          const rawCoords = route.geometry?.coordinates;
+          if (!Array.isArray(rawCoords) || rawCoords.length < 2) return;
+          const path = rawCoords
+            .filter(
+              (pair): pair is [number, number] =>
+                Array.isArray(pair) &&
+                pair.length >= 2 &&
+                Number.isFinite(pair[0]) &&
+                Number.isFinite(pair[1]),
+            )
+            .map(([lng, lat]) => ({ lat, lng }));
+          if (path.length < 2) return;
+
+          const summary = (route.legs ?? [])
+            .map((leg) => leg.summary?.trim())
+            .filter((s): s is string => Boolean(s))
+            .join(' / ');
+
+          parsed.push({
+            id: `osrm-direct-${idx}`,
+            label:
+              summary ||
+              (query.viaWaypoint
+                ? 'OSRM road detour'
+                : idx === 0
+                  ? 'OSRM primary road route'
+                  : `OSRM alternative road route ${idx + 1}`),
+            path,
+            distanceMeters: Math.max(
+              100,
+              Math.round(route.distance ?? computePolylineLengthMeters(path)),
+            ),
+            durationSeconds: Math.max(60, Math.round(route.duration ?? 600)),
+            source: 'osrm',
+            detourWaypoint: query.viaWaypoint,
+          });
+        });
+
+        return parsed.length > 0 ? parsed : null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  }
+
   public async fetchCandidates(query: RouteQuery): Promise<RouteCandidate[]> {
     const key = this.cacheKey(query);
     const hit = this.clientCache.get(key);
@@ -107,34 +205,50 @@ export class ApiRouteProvider implements RouteProvider {
       return hit.routes;
     }
 
-    try {
-      const res = await fetch('/api/routes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(query),
-      });
-
-      if (!res.ok) {
-        throw new Error(`Routes proxy returned ${res.status}`);
-      }
-
-      const data = (await res.json()) as { routes?: RouteCandidate[] };
-      const routes = (data.routes ?? []).map((route) => ({
-        ...route,
-        detourWaypoint: query.viaWaypoint,
-      }));
-
-      if (routes.length > 0) {
-        this.clientCache.set(key, { routes, expiresAt: Date.now() + 5 * 60 * 1000 });
-        return routes;
-      }
-    } catch {
-      // Fall back deterministically so safety evaluation never stalls
+    const existing = this.inFlight.get(key);
+    if (existing) {
+      return existing;
     }
 
-    const fallbackRoutes = await this.fallback.fetchCandidates(query);
-    this.clientCache.set(key, { routes: fallbackRoutes, expiresAt: Date.now() + 2 * 60 * 1000 });
-    return fallbackRoutes;
+    const work = (async (): Promise<RouteCandidate[]> => {
+      try {
+        const res = await fetch('/api/routes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(query),
+        });
+
+        if (res.ok) {
+          const data = (await res.json()) as { routes?: RouteCandidate[] };
+          const routes = (data.routes ?? []).map((route) => ({
+            ...route,
+            detourWaypoint: query.viaWaypoint,
+          }));
+
+          if (routes.some((r) => r.source === 'osrm')) {
+            this.clientCache.set(key, { routes, expiresAt: Date.now() + 5 * 60 * 1000 });
+            return routes;
+          }
+        }
+      } catch {
+        // Static deployment or proxy unreachable — try direct OSRM below
+      }
+
+      const directOsrm = await this.fetchDirectOsrm(query);
+      if (directOsrm && directOsrm.length > 0) {
+        this.clientCache.set(key, { routes: directOsrm, expiresAt: Date.now() + 5 * 60 * 1000 });
+        return directOsrm;
+      }
+
+      const fallbackRoutes = await this.fallback.fetchCandidates(query);
+      this.clientCache.set(key, { routes: fallbackRoutes, expiresAt: Date.now() + 10 * 1000 });
+      return fallbackRoutes;
+    })().finally(() => {
+      this.inFlight.delete(key);
+    });
+
+    this.inFlight.set(key, work);
+    return work;
   }
 }
 

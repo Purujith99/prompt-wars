@@ -60,6 +60,28 @@ const GEOCODE_TTL_MS = 15 * 60 * 1000;
 let nominatimQueueTail: Promise<void> = Promise.resolve();
 let lastNominatimRequestAt = 0;
 
+// Serialize/pace outbound OSRM calls (~120ms gap) and deduplicate concurrent identical queries
+let osrmQueueTail: Promise<void> = Promise.resolve();
+let lastOsrmRequestAt = 0;
+const inFlightRouteRequests = new Map<string, Promise<RouteCandidatePayload[] | null>>();
+
+function scheduleOsrmSlot<T>(task: () => Promise<T>): Promise<T> {
+  const run = osrmQueueTail.then(async () => {
+    const now = Date.now();
+    const waitMs = Math.max(0, 120 - (now - lastOsrmRequestAt));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    lastOsrmRequestAt = Date.now();
+    return task();
+  });
+  osrmQueueTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 function scheduleNominatimSlot<T>(task: () => Promise<T>): Promise<T> {
   const run = nominatimQueueTail.then(async () => {
     const now = Date.now();
@@ -537,91 +559,111 @@ async function startServer(): Promise<void> {
       `${OSRM_BASE_URL}/route/v1/driving/${coordsPath}` +
       `?alternatives=${validVia ? 'false' : '3'}&overview=full&geometries=geojson&steps=false`;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    try {
-      const upstream = await fetch(osrmUrl, {
-        headers: {
-          'User-Agent': PUBLIC_API_USER_AGENT,
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
+    let pending = inFlightRouteRequests.get(cacheKey);
+    if (!pending) {
+      pending = scheduleOsrmSlot(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10000);
+        try {
+          const upstream = await fetch(osrmUrl, {
+            headers: {
+              'User-Agent': PUBLIC_API_USER_AGENT,
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          });
+
+          // Respect public OSRM usage limits: never auto-retry 429 or 4xx errors
+          if (!upstream.ok) {
+            return null;
+          }
+
+          const data = (await upstream.json()) as {
+            code?: string;
+            routes?: Array<{
+              distance?: number;
+              duration?: number;
+              legs?: Array<{ summary?: string }>;
+              geometry?: {
+                type?: string;
+                coordinates?: Array<[number, number]>;
+              };
+            }>;
+          };
+
+          if (data.code === 'Ok' && Array.isArray(data.routes)) {
+            const parsed: RouteCandidatePayload[] = data.routes
+              .map((route, idx): RouteCandidatePayload | null => {
+                const rawCoords = route.geometry?.coordinates;
+                if (!Array.isArray(rawCoords) || rawCoords.length < 2) return null;
+
+                const pathPts: LatLng[] = rawCoords
+                  .filter(
+                    (pair): pair is [number, number] =>
+                      Array.isArray(pair) &&
+                      pair.length >= 2 &&
+                      Number.isFinite(pair[0]) &&
+                      Number.isFinite(pair[1]),
+                  )
+                  .map(([lng, lat]) => ({ lat, lng }));
+
+                if (pathPts.length < 2) return null;
+
+                const summary = (route.legs ?? [])
+                  .map((leg) => leg.summary?.trim())
+                  .filter((s): s is string => Boolean(s))
+                  .join(' / ');
+
+                return {
+                  id: `osrm-route-${idx}`,
+                  label:
+                    summary ||
+                    (validVia
+                      ? 'OSRM road detour'
+                      : idx === 0
+                        ? 'OSRM primary road route'
+                        : `OSRM alternative road route ${idx + 1}`),
+                  path: pathPts,
+                  distanceMeters: Math.max(
+                    100,
+                    Math.round(route.distance ?? pathLengthMeters(pathPts)),
+                  ),
+                  durationSeconds: Math.max(60, Math.round(route.duration ?? 600)),
+                  source: 'osrm',
+                };
+              })
+              .filter((item): item is RouteCandidatePayload => item !== null);
+
+            if (parsed.length > 0) {
+              return parsed;
+            }
+          }
+          return null;
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      }).finally(() => {
+        inFlightRouteRequests.delete(cacheKey);
       });
 
-      // Respect public OSRM usage limits: never auto-retry 429 or 4xx errors
-      if (upstream.ok) {
-        const data = (await upstream.json()) as {
-          code?: string;
-          routes?: Array<{
-            distance?: number;
-            duration?: number;
-            legs?: Array<{ summary?: string }>;
-            geometry?: {
-              type?: string;
-              coordinates?: Array<[number, number]>;
-            };
-          }>;
-        };
+      inFlightRouteRequests.set(cacheKey, pending);
+    }
 
-        if (data.code === 'Ok' && Array.isArray(data.routes)) {
-          const parsed: RouteCandidatePayload[] = data.routes
-            .map((route, idx): RouteCandidatePayload | null => {
-              const rawCoords = route.geometry?.coordinates;
-              if (!Array.isArray(rawCoords) || rawCoords.length < 2) return null;
-
-              const pathPts: LatLng[] = rawCoords
-                .filter(
-                  (pair): pair is [number, number] =>
-                    Array.isArray(pair) &&
-                    pair.length >= 2 &&
-                    Number.isFinite(pair[0]) &&
-                    Number.isFinite(pair[1]),
-                )
-                .map(([lng, lat]) => ({ lat, lng }));
-
-              if (pathPts.length < 2) return null;
-
-              const summary = (route.legs ?? [])
-                .map((leg) => leg.summary?.trim())
-                .filter((s): s is string => Boolean(s))
-                .join(' / ');
-
-              return {
-                id: `osrm-route-${idx}`,
-                label:
-                  summary ||
-                  (validVia
-                    ? 'OSRM road detour'
-                    : idx === 0
-                      ? 'OSRM primary road route'
-                      : `OSRM alternative road route ${idx + 1}`),
-                path: pathPts,
-                distanceMeters: Math.max(
-                  100,
-                  Math.round(route.distance ?? pathLengthMeters(pathPts)),
-                ),
-                durationSeconds: Math.max(60, Math.round(route.duration ?? 600)),
-                source: 'osrm',
-              };
-            })
-            .filter((item): item is RouteCandidatePayload => item !== null);
-
-          if (parsed.length > 0) {
-            setBoundedCache(routeCache, MAX_ROUTE_CACHE, cacheKey, parsed, ROUTE_TTL_MS);
-            res.json({ routes: parsed, cached: false });
-            return;
-          }
-        }
-      }
-    } catch {
-      // Fall through cleanly to deterministic corridor fallback
-    } finally {
-      clearTimeout(timer);
+    const osrmRoutes = await pending;
+    if (osrmRoutes && osrmRoutes.length > 0) {
+      setBoundedCache(routeCache, MAX_ROUTE_CACHE, cacheKey, osrmRoutes, ROUTE_TTL_MS);
+      res.json({ routes: osrmRoutes, cached: false });
+      return;
     }
 
     const fallbackRoutes = buildCorridorFallbackRoutes(origin, destination, validVia);
-    setBoundedCache(routeCache, MAX_ROUTE_CACHE, cacheKey, fallbackRoutes, ROUTE_TTL_MS);
-    res.json({ routes: fallbackRoutes, cached: false, fallbackNotice: 'OSRM unreachable; using corridor fallback.' });
+    res.json({
+      routes: fallbackRoutes,
+      cached: false,
+      fallbackNotice: 'OSRM unreachable; using corridor fallback.',
+    });
   });
 
   // Location search via configurable Nominatim endpoint (1 req/s throttled + cached)
