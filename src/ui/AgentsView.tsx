@@ -81,9 +81,9 @@ export function AgentsView({
           >
             {weather?.riskLevel ?? '--'}
           </div>
-          <p className="mt-3 text-xs text-[#9E9E9E] truncate">
+          <p className="mt-3 text-xs text-[#9E9E9E]">
             {weather
-              ? `${weather.condition} · ${weather.rainMmPerHour.toFixed(1)} mm/h · ${weather.windKph} km/h wind`
+              ? `${weather.temperatureC.toFixed(1)}°C · ${weather.condition} · ${weather.humidityPercent}% humidity · ${weather.windKph} km/h wind · ${weather.rainMmPerHour.toFixed(1)} mm/h · ${weather.maxPrecipProbability}% 6h rain`
               : 'Loading live Open-Meteo conditions'}
           </p>
         </div>

@@ -132,6 +132,7 @@ export interface SupplyRequest {
   status: RequestStatus;
   assignedVehicleId: string | null;
   assignedSupplierId: string | null;
+  preferredVehicleId?: string | null;
   stockReserved: boolean;
   stockDeducted: boolean;
   createdAt: string;
@@ -148,18 +149,26 @@ export interface FloodZone {
   source: 'map-click' | 'active-route-injection';
 }
 
+export interface WeatherForecastHour {
+  time: string;
+  precipProbability: number;
+  rainMm: number;
+}
+
 export interface WeatherReport {
   city: string;
   temperatureC: number;
   humidityPercent: number;
   rainMmPerHour: number;
+  forecastRainMmPerHour?: number;
   windKph: number;
   weatherCode: number;
   condition: string;
   maxPrecipProbability: number;
+  nextHours?: WeatherForecastHour[];
   observedAt: string;
   fetchedAt: string;
-  source: 'open-meteo' | 'fallback';
+  source: 'open-meteo' | 'fallback' | 'simulated';
   riskLevel: FloodRiskLevel;
   riskSummary: string;
 }

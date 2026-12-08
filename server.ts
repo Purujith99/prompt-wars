@@ -78,12 +78,14 @@ function scheduleNominatimSlot<T>(task: () => Promise<T>): Promise<T> {
 }
 
 function isBlockedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     lower === 'localhost' ||
     lower === '127.0.0.1' ||
     lower === '::1' ||
+    lower === '::ffff:127.0.0.1' ||
     lower === '0.0.0.0' ||
+    lower === '0:0:0:0' ||
     lower === '169.254.169.254' ||
     lower.endsWith('.internal')
   ) {
@@ -357,6 +359,13 @@ function setBoundedCache<T>(
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(self)');
+    next();
+  });
   app.use(express.json({ limit: '64kb' }));
 
   const generalApiLimiter = createRateLimiter(120, 60_000);
@@ -377,9 +386,10 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/weather', async (_req: Request, res: Response) => {
+  app.get('/api/weather', async (req: Request, res: Response) => {
     const now = Date.now();
-    if (weatherCache.entry && now < weatherCache.entry.expiresAt) {
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    if (!forceRefresh && weatherCache.entry && now < weatherCache.entry.expiresAt) {
       res.json({ ...(weatherCache.entry.value as Record<string, unknown>), cached: true });
       return;
     }
@@ -387,16 +397,15 @@ async function startServer(): Promise<void> {
     const url =
       `https://api.open-meteo.com/v1/forecast?latitude=${HYDERABAD_CENTER.lat}&longitude=${HYDERABAD_CENTER.lng}` +
       `&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m` +
-      `&hourly=precipitation_probability,rain&forecast_days=1&timezone=Asia%2FKolkata`;
+      `&hourly=precipitation_probability,rain&forecast_days=2&timezone=Asia%2FKolkata`;
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
       const upstream = await fetch(url, {
         headers: { 'User-Agent': PUBLIC_API_USER_AGENT },
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (!upstream.ok) {
         throw new Error(`Open-Meteo HTTP ${upstream.status}`);
@@ -413,25 +422,56 @@ async function startServer(): Promise<void> {
           time?: string;
         };
         hourly?: {
+          time?: string[];
           precipitation_probability?: number[];
           rain?: number[];
         };
       };
 
       const cur = data.current ?? {};
-      const nextHoursProbs = (data.hourly?.precipitation_probability ?? []).slice(0, 6);
-      const maxPrecipProbability =
-        nextHoursProbs.length > 0 ? Math.max(...nextHoursProbs.filter((n) => Number.isFinite(n))) : 0;
+      const hourlyTimes = data.hourly?.time ?? [];
+      const hourlyProbs = data.hourly?.precipitation_probability ?? [];
+      const hourlyRains = data.hourly?.rain ?? [];
+
+      const currentHourPrefix = typeof cur.time === 'string' ? cur.time.slice(0, 13) : '';
+      let startIdx = 0;
+      if (currentHourPrefix && hourlyTimes.length > 0) {
+        const matchedIdx = hourlyTimes.findIndex((t) => t.slice(0, 13) >= currentHourPrefix);
+        startIdx = matchedIdx >= 0 ? matchedIdx : 0;
+      }
+
+      const endIdx = Math.min(hourlyTimes.length || hourlyProbs.length, startIdx + 6);
+      const nextHoursProbs = hourlyProbs
+        .slice(startIdx, endIdx)
+        .filter((n) => typeof n === 'number' && Number.isFinite(n));
+      const nextHoursRains = hourlyRains
+        .slice(startIdx, endIdx)
+        .filter((n) => typeof n === 'number' && Number.isFinite(n));
+
+      const maxPrecipProbability = nextHoursProbs.length > 0 ? Math.max(...nextHoursProbs) : 0;
+      const forecastRainMmPerHour =
+        nextHoursRains.length > 0 ? Number(Math.max(...nextHoursRains).toFixed(1)) : 0;
+
+      const nextHours = Array.from({ length: Math.max(0, endIdx - startIdx) }, (_, offset) => {
+        const idx = startIdx + offset;
+        return {
+          time: hourlyTimes[idx] ?? '',
+          precipProbability: Math.round(hourlyProbs[idx] ?? 0),
+          rainMm: Number((hourlyRains[idx] ?? 0).toFixed(1)),
+        };
+      });
 
       const payload = {
         city: 'Hyderabad',
         temperatureC: Number((cur.temperature_2m ?? 28).toFixed(1)),
         humidityPercent: Math.round(cur.relative_humidity_2m ?? 72),
         rainMmPerHour: Number((cur.rain ?? cur.precipitation ?? 0).toFixed(1)),
+        forecastRainMmPerHour,
         windKph: Number((cur.wind_speed_10m ?? 12).toFixed(1)),
         weatherCode: cur.weather_code ?? 3,
         condition: describeWmoCode(cur.weather_code ?? 3),
         maxPrecipProbability: Math.round(maxPrecipProbability),
+        nextHours,
         observedAt: cur.time ?? new Date().toISOString(),
         fetchedAt: new Date().toISOString(),
         source: 'open-meteo',
@@ -445,16 +485,20 @@ async function startServer(): Promise<void> {
         temperatureC: 27.5,
         humidityPercent: 84,
         rainMmPerHour: 4.2,
+        forecastRainMmPerHour: 5.5,
         windKph: 18.0,
         weatherCode: 61,
         condition: 'Slight rain (offline fallback)',
         maxPrecipProbability: 65,
+        nextHours: [],
         observedAt: new Date().toISOString(),
         fetchedAt: new Date().toISOString(),
         source: 'fallback',
         cached: false,
       };
       res.json(fallback);
+    } finally {
+      clearTimeout(timer);
     }
   });
 
@@ -493,9 +537,9 @@ async function startServer(): Promise<void> {
       `${OSRM_BASE_URL}/route/v1/driving/${coordsPath}` +
       `?alternatives=${validVia ? 'false' : '3'}&overview=full&geometries=geojson&steps=false`;
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
       const upstream = await fetch(osrmUrl, {
         headers: {
           'User-Agent': PUBLIC_API_USER_AGENT,
@@ -503,7 +547,6 @@ async function startServer(): Promise<void> {
         },
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       // Respect public OSRM usage limits: never auto-retry 429 or 4xx errors
       if (upstream.ok) {
@@ -572,6 +615,8 @@ async function startServer(): Promise<void> {
       }
     } catch {
       // Fall through cleanly to deterministic corridor fallback
+    } finally {
+      clearTimeout(timer);
     }
 
     const fallbackRoutes = buildCorridorFallbackRoutes(origin, destination, validVia);
@@ -609,55 +654,58 @@ async function startServer(): Promise<void> {
       const results = await scheduleNominatimSlot(async () => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 7000);
-        const upstream = await fetch(url, {
-          headers: {
-            'User-Agent': PUBLIC_API_USER_AGENT,
-            Accept: 'application/json',
-            'Accept-Language': 'en',
-          },
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
+        try {
+          const upstream = await fetch(url, {
+            headers: {
+              'User-Agent': PUBLIC_API_USER_AGENT,
+              Accept: 'application/json',
+              'Accept-Language': 'en',
+            },
+            signal: controller.signal,
+          });
 
-        if (upstream.status === 429) {
-          throw new Error('RATE_LIMITED');
+          if (upstream.status === 429) {
+            throw new Error('RATE_LIMITED');
+          }
+          if (!upstream.ok) {
+            throw new Error(`Nominatim HTTP ${upstream.status}`);
+          }
+
+          const rawList = (await upstream.json()) as Array<{
+            place_id?: number | string;
+            display_name?: string;
+            name?: string;
+            lat?: string;
+            lon?: string;
+            type?: string;
+            category?: string;
+          }>;
+
+          return rawList
+            .map((item, idx): GeocodedPlacePayload | null => {
+              const lat = Number(item.lat);
+              const lng = Number(item.lon);
+              if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+              const displayName = (item.display_name ?? rawQuery).trim();
+              const shortName =
+                (item.name && item.name.trim()) ||
+                displayName.split(',')[0]?.trim() ||
+                rawQuery;
+
+              return {
+                id: `nom-${item.place_id ?? idx}`,
+                shortName,
+                displayName,
+                lat,
+                lng,
+                category: item.type || item.category || 'place',
+                source: 'nominatim',
+              };
+            })
+            .filter((entry): entry is GeocodedPlacePayload => entry !== null);
+        } finally {
+          clearTimeout(timer);
         }
-        if (!upstream.ok) {
-          throw new Error(`Nominatim HTTP ${upstream.status}`);
-        }
-
-        const rawList = (await upstream.json()) as Array<{
-          place_id?: number | string;
-          display_name?: string;
-          name?: string;
-          lat?: string;
-          lon?: string;
-          type?: string;
-          category?: string;
-        }>;
-
-        return rawList
-          .map((item, idx): GeocodedPlacePayload | null => {
-            const lat = Number(item.lat);
-            const lng = Number(item.lon);
-            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-            const displayName = (item.display_name ?? rawQuery).trim();
-            const shortName =
-              (item.name && item.name.trim()) ||
-              displayName.split(',')[0]?.trim() ||
-              rawQuery;
-
-            return {
-              id: `nom-${item.place_id ?? idx}`,
-              shortName,
-              displayName,
-              lat,
-              lng,
-              category: item.type || item.category || 'place',
-              source: 'nominatim',
-            };
-          })
-          .filter((entry): entry is GeocodedPlacePayload => entry !== null);
       });
 
       setBoundedCache(geocodeSearchCache, MAX_GEOCODE_CACHE, cacheKey, results, GEOCODE_TTL_MS);
@@ -701,50 +749,53 @@ async function startServer(): Promise<void> {
       const place = await scheduleNominatimSlot(async () => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 7000);
-        const upstream = await fetch(url, {
-          headers: {
-            'User-Agent': PUBLIC_API_USER_AGENT,
-            Accept: 'application/json',
-            'Accept-Language': 'en',
-          },
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
+        try {
+          const upstream = await fetch(url, {
+            headers: {
+              'User-Agent': PUBLIC_API_USER_AGENT,
+              Accept: 'application/json',
+              'Accept-Language': 'en',
+            },
+            signal: controller.signal,
+          });
 
-        if (!upstream.ok) {
-          throw new Error(`Nominatim reverse HTTP ${upstream.status}`);
-        }
+          if (!upstream.ok) {
+            throw new Error(`Nominatim reverse HTTP ${upstream.status}`);
+          }
 
-        const data = (await upstream.json()) as {
-          place_id?: number | string;
-          display_name?: string;
-          name?: string;
-          address?: {
-            suburb?: string;
-            neighbourhood?: string;
-            road?: string;
-            city_district?: string;
-            city?: string;
+          const data = (await upstream.json()) as {
+            place_id?: number | string;
+            display_name?: string;
+            name?: string;
+            address?: {
+              suburb?: string;
+              neighbourhood?: string;
+              road?: string;
+              city_district?: string;
+              city?: string;
+            };
           };
-        };
 
-        const shortName =
-          data.address?.suburb ||
-          data.address?.neighbourhood ||
-          data.address?.road ||
-          data.name ||
-          data.display_name?.split(',')[0] ||
-          'Selected Location';
+          const shortName =
+            data.address?.suburb ||
+            data.address?.neighbourhood ||
+            data.address?.road ||
+            data.name ||
+            data.display_name?.split(',')[0] ||
+            'Selected Location';
 
-        return {
-          id: `nom-rev-${data.place_id ?? cacheKey}`,
-          shortName: shortName.trim(),
-          displayName: (data.display_name ?? shortName).trim(),
-          lat,
-          lng,
-          category: 'reverse',
-          source: 'nominatim' as const,
-        };
+          return {
+            id: `nom-rev-${data.place_id ?? cacheKey}`,
+            shortName: shortName.trim(),
+            displayName: (data.display_name ?? shortName).trim(),
+            lat,
+            lng,
+            category: 'reverse',
+            source: 'nominatim' as const,
+          };
+        } finally {
+          clearTimeout(timer);
+        }
       });
 
       setBoundedCache(geocodeReverseCache, MAX_GEOCODE_CACHE, cacheKey, place, GEOCODE_TTL_MS);

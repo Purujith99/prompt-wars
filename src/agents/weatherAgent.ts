@@ -12,6 +12,7 @@ export function evaluateWeatherConditions(
   nowIso = new Date().toISOString(),
 ): WeatherEvaluation {
   const rain = raw.rainMmPerHour;
+  const forecastRain = raw.forecastRainMmPerHour ?? rain;
   const prob = raw.maxPrecipProbability;
   const floodCount = activeFloodZones.length;
 
@@ -26,14 +27,14 @@ export function evaluateWeatherConditions(
         ? `Severe flood risk: ${floodCount} active flood zone(s) blocking corridors with ${rain.toFixed(1)} mm/h rain.`
         : `Severe monsoon rainfall (${rain.toFixed(1)} mm/h, ${raw.condition}) — high likelihood of waterlogging.`;
     severity = 'alert';
-  } else if (rain >= 7 || floodCount === 1 || prob >= 75) {
+  } else if (rain >= 7 || forecastRain >= 10 || floodCount === 1 || prob >= 75) {
     riskLevel = 'High';
     riskSummary =
       floodCount > 0
         ? `High flood risk: ${floodCount} active flood zone on Hyderabad corridors; detours enforced.`
-        : `High rain risk (${rain.toFixed(1)} mm/h, ${prob}% precip probability) — monitor low-lying arterials.`;
+        : `High rain risk (${rain.toFixed(1)} mm/h now, up to ${forecastRain.toFixed(1)} mm/h & ${prob}% next-6h precip) — monitor low-lying arterials.`;
     severity = 'warning';
-  } else if (rain >= 1.5 || prob >= 45) {
+  } else if (rain >= 1.5 || forecastRain >= 2 || prob >= 45) {
     riskLevel = 'Elevated';
     riskSummary = `Elevated rain watch (${raw.condition}, ${prob}% next-6h precip probability).`;
     severity = 'warning';

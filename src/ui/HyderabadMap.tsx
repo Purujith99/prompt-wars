@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import L from 'leaflet';
 import {
   Circle,
@@ -290,32 +290,53 @@ export function HyderabadMap({
           </Circle>
         ))}
 
-        {/* Invalidated Old Routes (Dashed) */}
+        {/* Invalidated Old Routes (Dashed with black highlight) */}
         {vehicles.map((vehicle) =>
           vehicle.previousRoute && vehicle.previousRoute.path.length >= 2 ? (
-            <Polyline
-              key={`prev-${vehicle.id}`}
-              positions={toLeafletPositions(vehicle.previousRoute.path)}
-              pathOptions={{
-                color: '#B5B5B5',
-                weight: 3.5,
-                opacity: 0.9,
-                dashArray: '10 8',
-              }}
-            />
+            <Fragment key={`prev-${vehicle.id}`}>
+              <Polyline
+                positions={toLeafletPositions(vehicle.previousRoute.path)}
+                pathOptions={{
+                  color: '#000000',
+                  weight: 6,
+                  opacity: 0.85,
+                  dashArray: '10 8',
+                }}
+              />
+              <Polyline
+                positions={toLeafletPositions(vehicle.previousRoute.path)}
+                pathOptions={{
+                  color: '#B5B5B5',
+                  weight: 3,
+                  opacity: 0.95,
+                  dashArray: '10 8',
+                }}
+              />
+            </Fragment>
           ) : null,
         )}
 
         {showSeparateLatestOldPath && latestReroute && (
-          <Polyline
-            positions={toLeafletPositions(latestReroute.oldPath)}
-            pathOptions={{
-              color: '#9E9E9E',
-              weight: 3,
-              opacity: 0.85,
-              dashArray: '10 8',
-            }}
-          />
+          <>
+            <Polyline
+              positions={toLeafletPositions(latestReroute.oldPath)}
+              pathOptions={{
+                color: '#000000',
+                weight: 5.5,
+                opacity: 0.85,
+                dashArray: '10 8',
+              }}
+            />
+            <Polyline
+              positions={toLeafletPositions(latestReroute.oldPath)}
+              pathOptions={{
+                color: '#9E9E9E',
+                weight: 2.8,
+                opacity: 0.95,
+                dashArray: '10 8',
+              }}
+            />
+          </>
         )}
 
         {/* Planned Second Leg (Supplier -> Camp) */}
@@ -323,31 +344,50 @@ export function HyderabadMap({
           vehicle.status === 'en_route_to_supplier' &&
           vehicle.nextLegRoute &&
           vehicle.nextLegRoute.path.length >= 2 ? (
-            <Polyline
-              key={`next-${vehicle.id}`}
-              positions={toLeafletPositions(vehicle.nextLegRoute.path)}
-              pathOptions={{
-                color: '#808080',
-                weight: 2.2,
-                opacity: 0.75,
-                dashArray: '4 7',
-              }}
-            />
+            <Fragment key={`next-${vehicle.id}`}>
+              <Polyline
+                positions={toLeafletPositions(vehicle.nextLegRoute.path)}
+                pathOptions={{
+                  color: '#000000',
+                  weight: 4.5,
+                  opacity: 0.75,
+                  dashArray: '4 7',
+                }}
+              />
+              <Polyline
+                positions={toLeafletPositions(vehicle.nextLegRoute.path)}
+                pathOptions={{
+                  color: '#A3A3A3',
+                  weight: 2,
+                  opacity: 0.9,
+                  dashArray: '4 7',
+                }}
+              />
+            </Fragment>
           ) : null,
         )}
 
-        {/* Active Safe Vehicle Routes (Solid White) */}
+        {/* Active Safe Vehicle Routes (White with black highlight casing) */}
         {vehicles.map((vehicle) =>
           vehicle.activeRoute && vehicle.activeRoute.path.length >= 2 ? (
-            <Polyline
-              key={`active-${vehicle.id}`}
-              positions={toLeafletPositions(vehicle.activeRoute.path)}
-              pathOptions={{
-                color: '#FFFFFF',
-                weight: selectedVehicleId === vehicle.id ? 5 : 3.8,
-                opacity: 1,
-              }}
-            />
+            <Fragment key={`active-${vehicle.id}`}>
+              <Polyline
+                positions={toLeafletPositions(vehicle.activeRoute.path)}
+                pathOptions={{
+                  color: '#000000',
+                  weight: selectedVehicleId === vehicle.id ? 9 : 7.5,
+                  opacity: 0.95,
+                }}
+              />
+              <Polyline
+                positions={toLeafletPositions(vehicle.activeRoute.path)}
+                pathOptions={{
+                  color: '#FFFFFF',
+                  weight: selectedVehicleId === vehicle.id ? 4.5 : 3.2,
+                  opacity: 1,
+                }}
+              />
+            </Fragment>
           ) : null,
         )}
 
@@ -357,9 +397,17 @@ export function HyderabadMap({
             <Polyline
               positions={toLeafletPositions(customRoutePlan.route.path)}
               pathOptions={{
+                color: '#000000',
+                weight: 8,
+                opacity: 0.9,
+              }}
+            />
+            <Polyline
+              positions={toLeafletPositions(customRoutePlan.route.path)}
+              pathOptions={{
                 color: '#D6D6D6',
-                weight: 4.5,
-                opacity: 0.95,
+                weight: 3.8,
+                opacity: 1,
               }}
             >
               <Tooltip sticky>
@@ -513,6 +561,7 @@ export function HyderabadMap({
           <Marker
             key={veh.id}
             position={[veh.telemetry.position.lat, veh.telemetry.position.lng]}
+            zIndexOffset={selectedVehicleId === veh.id ? 900 : 500}
             icon={createVehicleIcon(
               veh.name,
               veh.status !== 'idle',
@@ -561,7 +610,10 @@ export function HyderabadMap({
         className="pointer-events-auto absolute bottom-8 left-3 z-[400] flex flex-wrap items-center gap-x-4 gap-y-1.5 bg-[#121212] border border-[#2B2B2B] rounded-full px-4 py-2 text-[11px] text-[#E6E6E6]"
       >
         <span className="flex items-center gap-1.5 whitespace-nowrap">
-          <span className="inline-block w-4 h-[3px] bg-[#FFFFFF]" aria-hidden="true" />
+          <span
+            className="inline-block w-4 h-[5px] bg-[#FFFFFF] border border-[#000000] rounded-sm"
+            aria-hidden="true"
+          />
           Safe route
         </span>
         <span className="flex items-center gap-1.5 whitespace-nowrap">

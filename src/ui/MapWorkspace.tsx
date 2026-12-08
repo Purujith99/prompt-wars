@@ -11,9 +11,10 @@ import type {
   WeatherReport,
 } from '../data/types.ts';
 import { ITEM_LABELS } from '../data/hyderabad.ts';
+import type { WeatherScenarioMode } from '../services/weatherService.ts';
 import { HyderabadMap } from './HyderabadMap.tsx';
 import { LocationRoutePanel } from './LocationRoutePanel.tsx';
-import { Pause, Play, RotateCcw, AlertTriangle, CloudRain, Trash2 } from 'lucide-react';
+import { Pause, Play, RotateCcw, AlertTriangle, CloudRain, RefreshCw, Trash2 } from 'lucide-react';
 
 interface MapWorkspaceProps {
   suppliers: Supplier[];
@@ -23,6 +24,8 @@ interface MapWorkspaceProps {
   floodZones: FloodZone[];
   latestReroute: RerouteHighlight | null;
   weather: WeatherReport | null;
+  weatherMode: WeatherScenarioMode;
+  isRefreshingWeather: boolean;
   floodPlacementMode: boolean;
   selectedVehicleId: string | null;
   isPlaying: boolean;
@@ -56,6 +59,8 @@ interface MapWorkspaceProps {
   onCalculateCustomRoute: () => void;
   onClearCustomRoute: () => void;
   onPlaceFloodAtLocation: (place: GeocodedPlace) => void;
+  onRefreshWeather: () => void;
+  onChangeWeatherMode: (mode: WeatherScenarioMode) => void;
 }
 
 function formatEta(etaSeconds: number | null): string {
@@ -95,6 +100,8 @@ export function MapWorkspace({
   floodZones,
   latestReroute,
   weather,
+  weatherMode,
+  isRefreshingWeather,
   floodPlacementMode,
   selectedVehicleId,
   isPlaying,
@@ -128,6 +135,8 @@ export function MapWorkspace({
   onCalculateCustomRoute,
   onClearCustomRoute,
   onPlaceFloodAtLocation,
+  onRefreshWeather,
+  onChangeWeatherMode,
 }: MapWorkspaceProps) {
   const activeVehiclesCount = vehicles.filter((v) => v.status !== 'idle').length;
   const pendingCount = requests.filter((r) => r.status === 'pending').length;
@@ -200,32 +209,103 @@ export function MapWorkspace({
         </div>
 
         <div className="rounded-[32px] p-6 bg-[#1F1F1F] text-[#E6E6E6]">
-          <div className="flex items-center justify-between text-xs font-semibold">
+          <div className="flex items-center justify-between text-xs font-semibold gap-2">
             <span className="flex items-center gap-1.5">
               <CloudRain className="w-4 h-4 text-[#9E9E9E]" aria-hidden={true} />
-              Hyderabad Rain
+              Hyderabad Weather
             </span>
-            <span
-              className={`font-bold ${
-                weather?.riskLevel === 'Severe' || weather?.riskLevel === 'High'
-                  ? 'text-[#FF5A4F]'
-                  : 'text-[#9E9E9E]'
-              }`}
-            >
-              {weather ? `${weather.riskLevel} risk` : 'Loading'}
+            <div className="flex items-center gap-2">
+              <span
+                className={`font-bold ${
+                  weather?.riskLevel === 'Severe' || weather?.riskLevel === 'High'
+                    ? 'text-[#FF5A4F]'
+                    : 'text-[#9E9E9E]'
+                }`}
+              >
+                {weather ? `${weather.riskLevel} risk` : 'Loading'}
+              </span>
+              <button
+                type="button"
+                onClick={onRefreshWeather}
+                disabled={isRefreshingWeather}
+                aria-label="Refresh Hyderabad weather forecast"
+                title="Refresh weather forecast"
+                className="p-1 rounded-full text-[#9E9E9E] hover:text-[#E6E6E6] hover:bg-[#2A2A2A] disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isRefreshingWeather ? 'animate-spin' : ''}`}
+                  aria-hidden={true}
+                />
+              </button>
+            </div>
+          </div>
+          <div className="mt-3 flex items-baseline justify-between gap-2">
+            <div className="flex items-baseline gap-1">
+              <span className="kpi-number text-[44px] xl:text-[52px]">
+                {weather ? weather.temperatureC.toFixed(1) : '--'}
+              </span>
+              <span className="text-sm font-semibold text-[#9E9E9E]">°C</span>
+            </div>
+            <span className="text-xs font-bold text-[#E6E6E6] text-right">
+              {weather ? weather.condition : 'Fetching...'}
             </span>
           </div>
-          <div className="mt-4 flex items-baseline gap-2">
-            <span className="kpi-number text-[56px] xl:text-[64px]">
-              {weather ? weather.rainMmPerHour.toFixed(1) : '--'}
-            </span>
-            <span className="text-sm font-semibold text-[#9E9E9E]">mm/h</span>
+          {weather ? (
+            <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[#9E9E9E]">Humidity</span>
+                <span className="font-bold tabular-nums text-[#E6E6E6]">
+                  {weather.humidityPercent}%
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[#9E9E9E]">Wind</span>
+                <span className="font-bold tabular-nums text-[#E6E6E6]">
+                  {weather.windKph} km/h
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[#9E9E9E]">Rain</span>
+                <span className="font-bold tabular-nums text-[#E6E6E6]">
+                  {weather.rainMmPerHour.toFixed(1)} mm/h
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[#9E9E9E]">Next 6h</span>
+                <span className="font-bold tabular-nums text-[#E6E6E6]">
+                  {weather.maxPrecipProbability}%
+                </span>
+              </div>
+            </div>
+          ) : (
+            <p className="mt-3 text-xs text-[#9E9E9E]">Fetching live Open-Meteo telemetry</p>
+          )}
+          <div className="mt-3 flex items-center gap-1.5" role="group" aria-label="Weather forecast mode">
+            {(
+              [
+                { id: 'live', label: 'Live' },
+                { id: 'moderate_rain', label: 'Mod Rain' },
+                { id: 'monsoon', label: 'Monsoon' },
+              ] as const
+            ).map((opt) => {
+              const active = weatherMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onChangeWeatherMode(opt.id)}
+                  aria-pressed={active}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-colors duration-150 cursor-pointer ${
+                    active
+                      ? 'bg-[#D6D6D6] text-[#121212]'
+                      : 'bg-[#121212] text-[#9E9E9E] border border-[#2E2E2E] hover:text-[#E6E6E6]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
-          <p className="mt-3 text-xs text-[#9E9E9E] truncate">
-            {weather
-              ? `${weather.temperatureC}°C · ${weather.condition} · ${weather.maxPrecipProbability}% rain`
-              : 'Fetching live Open-Meteo telemetry'}
-          </p>
         </div>
 
         <div
@@ -370,7 +450,7 @@ export function MapWorkspace({
               <p className="text-xs text-[#9E9E9E]">
                 {floodPlacementMode
                   ? 'Flood placement mode active — click anywhere on the map to place a 1.3 km flood zone, or click an existing red zone to remove it.'
-                  : 'OpenStreetMap dark basemap with OSRM road routes; solid white shows active safe paths and dashed lines show previous invalidated routes.'}
+                  : 'OpenStreetMap basemap with OSRM road routes; black-highlighted white lines show active safe paths and dashed lines show previous invalidated routes.'}
               </p>
             </div>
             {isReplanning && (
@@ -469,7 +549,7 @@ export function MapWorkspace({
                   Ready to demonstrate live rerouting
                 </p>
                 <p className="text-xs leading-relaxed text-[#9E9E9E]">
-                  Press <strong className="text-[#E6E6E6]">Flood active route</strong> above or drop a stock level before pickup in the Stock tab. The invalidated route will appear dashed while the safe OSRM detour renders solid white.
+                  Press <strong className="text-[#E6E6E6]">Flood active route</strong> above or drop a stock level before pickup in the Stock tab. The invalidated route will appear dashed while the safe OSRM detour renders black-highlighted white.
                 </p>
               </div>
             )}
@@ -558,6 +638,7 @@ export function MapWorkspace({
               <button
                 key={veh.id}
                 type="button"
+                aria-pressed={isActiveCard}
                 onClick={() => onSelectVehicle(veh.id)}
                 className={`text-left rounded-[32px] p-6 transition-colors duration-150 cursor-pointer ${
                   isActiveCard

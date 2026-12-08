@@ -16,6 +16,8 @@ import { LocalCorridorRouteProvider } from '../src/services/routingService.ts';
 import type { RouteProvider, RouteQuery } from '../src/services/routingService.ts';
 import { findFastestSafeRoute } from '../src/agents/routeAgent.ts';
 import { selectQuickestSafeSupplier } from '../src/agents/supplyAgent.ts';
+import { evaluateWeatherConditions } from '../src/agents/weatherAgent.ts';
+import { createSimulatedWeatherObservation } from '../src/services/weatherService.ts';
 import {
   advanceSimulationStep,
   assignPendingRequests,
@@ -365,5 +367,65 @@ describe('Coordinator Agent — all 4 replanning rules', () => {
     assert.equal(retriedReq.assignedSupplierId, 'supplier-b');
     assert.equal(retriedReq.stockReserved, true);
     assert.ok(retriedReq.assignedVehicleId, 'A vehicle must be reassigned upon recovery');
+  });
+
+  it('Dispatches Relief Camp 3 and honors preferredVehicleId for Relief Van 03', async () => {
+    const camps = createInitialCamps();
+    assert.ok(
+      camps.some((c) => c.id === 'camp-3' && c.name === 'Relief Camp 3'),
+      'Relief Camp 3 should be present in initial camps',
+    );
+
+    const initial = buildEmptyState([
+      makeRequest({
+        id: 'req-van3',
+        campId: 'camp-3',
+        item: 'food',
+        quantity: 150,
+        preferredVehicleId: 'veh-3',
+      }),
+    ]);
+
+    const dispatched = await assignPendingRequests(initial, routeProvider, locationService, NOW);
+    const req = dispatched.requests.find((r) => r.id === 'req-van3')!;
+    const van3 = dispatched.vehicles.find((v) => v.id === 'veh-3')!;
+
+    assert.equal(req.status, 'en_route_to_supplier');
+    assert.equal(req.assignedVehicleId, 'veh-3');
+    assert.equal(van3.status, 'en_route_to_supplier');
+    assert.equal(van3.assignedCampId, 'camp-3');
+  });
+
+  it('Weather Agent assesses Low, High, and Severe risk across live and simulated rainfall', () => {
+    const dryObs = {
+      city: 'Hyderabad',
+      temperatureC: 30,
+      humidityPercent: 40,
+      rainMmPerHour: 0,
+      forecastRainMmPerHour: 0,
+      windKph: 7,
+      weatherCode: 3,
+      condition: 'Overcast',
+      maxPrecipProbability: 10,
+      observedAt: NOW,
+      fetchedAt: NOW,
+      source: 'open-meteo' as const,
+    };
+    const lowEval = evaluateWeatherConditions(dryObs, [], NOW);
+    assert.equal(lowEval.report.riskLevel, 'Low');
+
+    const modRainEval = evaluateWeatherConditions(
+      createSimulatedWeatherObservation('moderate_rain'),
+      [],
+      NOW,
+    );
+    assert.equal(modRainEval.report.riskLevel, 'High');
+
+    const monsoonEval = evaluateWeatherConditions(
+      createSimulatedWeatherObservation('monsoon'),
+      [],
+      NOW,
+    );
+    assert.equal(monsoonEval.report.riskLevel, 'Severe');
   });
 });

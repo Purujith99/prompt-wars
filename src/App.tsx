@@ -34,7 +34,11 @@ import {
 import { reverseGeocodeCoordinate } from './services/geocodingService.ts';
 import { defaultLocationService } from './services/locationService.ts';
 import { defaultRouteProvider } from './services/routingService.ts';
-import { fetchHyderabadWeather } from './services/weatherService.ts';
+import {
+  createSimulatedWeatherObservation,
+  fetchHyderabadWeather,
+  type WeatherScenarioMode,
+} from './services/weatherService.ts';
 import {
   requestCompetingRequestsAdvice,
   requestDispatchExplanation,
@@ -69,6 +73,7 @@ export default function App() {
   const [speedMultiplier, setSpeedMultiplier] = useState<1 | 2 | 4>(2);
   const [isReplanning, setIsReplanning] = useState(false);
   const [isRefreshingWeather, setIsRefreshingWeather] = useState(false);
+  const [weatherMode, setWeatherMode] = useState<WeatherScenarioMode>('live');
   const [isLoadingAdvice, setIsLoadingAdvice] = useState(false);
 
   // Location search, current browser GPS, and custom OSRM route explorer state
@@ -161,23 +166,38 @@ export default function App() {
     }
   }, []);
 
-  const refreshWeather = useCallback(async () => {
-    setIsRefreshingWeather(true);
-    try {
-      const raw = await fetchHyderabadWeather();
-      const nowIso = new Date().toISOString();
-      setSimState((prev) => {
-        const evaluated = evaluateWeatherConditions(raw, prev.floodZones, nowIso);
-        return {
-          ...prev,
-          weather: evaluated.report,
-          logs: [evaluated.log, ...prev.logs].slice(0, 120),
-        };
-      });
-    } finally {
-      setIsRefreshingWeather(false);
-    }
-  }, []);
+  const refreshWeather = useCallback(
+    async (force = false, modeOverride?: WeatherScenarioMode) => {
+      const targetMode = modeOverride ?? weatherMode;
+      setIsRefreshingWeather(true);
+      try {
+        const raw =
+          targetMode === 'live'
+            ? await fetchHyderabadWeather(force)
+            : createSimulatedWeatherObservation(targetMode);
+        const nowIso = new Date().toISOString();
+        setSimState((prev) => {
+          const evaluated = evaluateWeatherConditions(raw, prev.floodZones, nowIso);
+          return {
+            ...prev,
+            weather: evaluated.report,
+            logs: [evaluated.log, ...prev.logs].slice(0, 120),
+          };
+        });
+      } finally {
+        setIsRefreshingWeather(false);
+      }
+    },
+    [weatherMode],
+  );
+
+  const handleChangeWeatherMode = useCallback(
+    (nextMode: WeatherScenarioMode) => {
+      setWeatherMode(nextMode);
+      void refreshWeather(true, nextMode);
+    },
+    [refreshWeather],
+  );
 
   const initializeScenario = useCallback(async () => {
     busyRef.current = true;
@@ -200,7 +220,9 @@ export default function App() {
       );
       setSimState((prev) => ({
         ...moving,
-        weather: prev.weather,
+        weather: prev.weather
+          ? evaluateWeatherConditions(prev.weather, moving.floodZones, nowIso).report
+          : null,
       }));
       const firstActive = moving.vehicles.find((v) => v.status !== 'idle');
       if (firstActive) {
@@ -216,7 +238,16 @@ export default function App() {
   useEffect(() => {
     void initializeScenario();
     void refreshWeather();
-  }, [initializeScenario, refreshWeather]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (weatherMode !== 'live') return;
+    const timer = window.setInterval(() => {
+      void refreshWeather(false, 'live');
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [weatherMode, refreshWeather]);
 
   // Auto-run simulation tick loop (controlled by Play/Pause and 1x/2x/4x speed)
   useEffect(() => {
@@ -479,6 +510,7 @@ export default function App() {
       item: ItemId;
       quantity: number;
       urgency: UrgencyLevel;
+      preferredVehicleId?: string | null;
     }) => {
       busyRef.current = true;
       setIsReplanning(true);
@@ -493,6 +525,7 @@ export default function App() {
           status: 'pending',
           assignedVehicleId: null,
           assignedSupplierId: null,
+          preferredVehicleId: params.preferredVehicleId ?? null,
           stockReserved: false,
           stockDeducted: false,
           createdAt: nowIso,
@@ -512,6 +545,9 @@ export default function App() {
           nowIso,
         );
         setSimState(dispatched);
+        if (params.preferredVehicleId) {
+          setSelectedVehicleId(params.preferredVehicleId);
+        }
         void refreshPriorityAdvice(dispatched);
       } finally {
         busyRef.current = false;
@@ -603,6 +639,8 @@ export default function App() {
             floodZones={simState.floodZones}
             latestReroute={simState.latestReroute}
             weather={simState.weather}
+            weatherMode={weatherMode}
+            isRefreshingWeather={isRefreshingWeather}
             floodPlacementMode={floodPlacementMode}
             selectedVehicleId={selectedVehicleId}
             isPlaying={isPlaying}
@@ -639,6 +677,8 @@ export default function App() {
               setCustomRouteError(null);
             }}
             onPlaceFloodAtLocation={handlePlaceFloodAtLocation}
+            onRefreshWeather={() => void refreshWeather(true)}
+            onChangeWeatherMode={handleChangeWeatherMode}
           />
         )}
 
@@ -667,7 +707,7 @@ export default function App() {
             logs={simState.logs}
             weather={simState.weather}
             isRefreshingWeather={isRefreshingWeather}
-            onRefreshWeather={() => void refreshWeather()}
+            onRefreshWeather={() => void refreshWeather(true)}
           />
         )}
       </main>

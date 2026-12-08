@@ -23,6 +23,7 @@ interface RequestsViewProps {
     item: ItemId;
     quantity: number;
     urgency: UrgencyLevel;
+    preferredVehicleId?: string | null;
   }) => void;
   onRefreshAdvice: () => void;
 }
@@ -56,6 +57,7 @@ export function RequestsView({
   const [item, setItem] = useState<ItemId>('water');
   const [quantityInput, setQuantityInput] = useState<string>('300');
   const [urgency, setUrgency] = useState<UrgencyLevel>('critical');
+  const [preferredVehicleId, setPreferredVehicleId] = useState<string>('');
   const [formError, setFormError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'pending' | 'delivered'>('all');
 
@@ -85,7 +87,13 @@ export function RequestsView({
       return;
     }
     setFormError(null);
-    onCreateRequest({ campId, item, quantity: parsed, urgency });
+    onCreateRequest({
+      campId,
+      item,
+      quantity: parsed,
+      urgency,
+      preferredVehicleId: preferredVehicleId || null,
+    });
   };
 
   return (
@@ -177,6 +185,25 @@ export function RequestsView({
                 ))}
               </select>
             </div>
+          </div>
+
+          <div>
+            <label htmlFor="req-vehicle" className="block text-xs font-bold text-[#E6E6E6] mb-2">
+              Relief Van
+            </label>
+            <select
+              id="req-vehicle"
+              value={preferredVehicleId}
+              onChange={(e) => setPreferredVehicleId(e.target.value)}
+              className="w-full rounded-[16px] bg-[#121212] border border-[#333333] px-4 py-3 text-sm text-[#E6E6E6]"
+            >
+              <option value="">Auto-assign fastest available van</option>
+              {vehicles.map((veh) => (
+                <option key={veh.id} value={veh.id}>
+                  {veh.name} · {veh.telemetry.currentArea} ({veh.status === 'idle' ? 'Idle' : 'Busy'})
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">

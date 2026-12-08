@@ -121,14 +121,27 @@ export async function assignPendingRequests(
       continue;
     }
 
-    // Evaluate all idle vehicles to pick the fastest safe (vehicle, supplier) pair
+    let candidateVehicles = idleVehicles;
+    if (req.preferredVehicleId) {
+      const preferred = state.vehicles.find((v) => v.id === req.preferredVehicleId);
+      if (preferred && preferred.status !== 'idle') {
+        req.statusNote = `Pending — waiting for ${preferred.name} to finish current run.`;
+        req.updatedAt = nowIso;
+        continue;
+      }
+      if (preferred) {
+        candidateVehicles = [preferred];
+      }
+    }
+
+    // Evaluate candidate idle vehicles to pick the fastest safe (vehicle, supplier) pair
     let bestCombo: {
       vehicle: Vehicle;
       evalResult: Awaited<ReturnType<typeof selectQuickestSafeSupplier>>;
     } | null = null;
     let lastRejectedSummary = '';
 
-    for (const veh of idleVehicles) {
+    for (const veh of candidateVehicles) {
       const evalResult = await selectQuickestSafeSupplier({
         item: req.item,
         quantity: req.quantity,

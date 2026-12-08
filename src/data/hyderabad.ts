@@ -112,6 +112,13 @@ export function createInitialCamps(): ReliefCamp[] {
       position: { lat: 17.3585, lng: 78.4745 },
       occupants: 820,
     },
+    {
+      id: 'camp-3',
+      name: 'Relief Camp 3',
+      areaName: 'LB Nagar East',
+      position: { lat: 17.3457, lng: 78.5522 },
+      occupants: 580,
+    },
   ];
 }
 
@@ -209,6 +216,21 @@ export function createSeedRequests(nowIso = new Date().toISOString()): SupplyReq
       item: 'medicine',
       quantity: 120,
       urgency: 'critical',
+      status: 'pending',
+      assignedVehicleId: null,
+      assignedSupplierId: null,
+      stockReserved: false,
+      stockDeducted: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      statusNote: 'Awaiting automated dispatch.',
+    },
+    {
+      id: 'req-seed-3',
+      campId: 'camp-3',
+      item: 'food',
+      quantity: 250,
+      urgency: 'high',
       status: 'pending',
       assignedVehicleId: null,
       assignedSupplierId: null,

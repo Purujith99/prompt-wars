@@ -14,7 +14,7 @@ Relief Swarm is a full-stack TypeScript (React + Express) single-dashboard simul
   - **Nominatim Location Search & Reverse Geocoding**: Search Hyderabad landmarks/areas, pick source & destination points, center the map, or inject flood zones at searched locations—throttled to <=1 req/s with caching to respect Nominatim public usage limits.
   - **Current Location**: Browser Geolocation API integration with clear permission and error handling.
 - **Single Operational Dashboard**: Four responsive tabs (**Map**, **Requests**, **Stock**, **Agents**) with a side rail on desktop and a bottom bar on mobile.
-- **Live Rerouting Highlight**: Invalidated routes render dashed while newly computed safe detours render solid white, paired with a prominent decision card explaining why the reroute occurred.
+- **Live Rerouting Highlight**: Invalidated routes render dashed while newly computed safe detours render black-highlighted white, paired with a prominent decision card explaining why the reroute occurred.
 - **Simulate Flood Controls**: Click directly on the map to place or remove a red flood zone, or press **Flood active route** to inject a flood zone ahead of an in-transit vehicle.
 - **Inventory Lifecycle**: Supplier stock is editable in whole numbers (`0–10,000`), reserved on assignment, and deducted on pickup.
 - **Automated Deterministic Agents**:
@@ -38,7 +38,7 @@ Relief Swarm is a full-stack TypeScript (React + Express) single-dashboard simul
 │   ├── data/
 │   │   ├── types.ts           # Shared TypeScript domain contracts
 │   │   └── hyderabad.ts       # Mock Hyderabad suppliers (A North, B East, C SW),
-│   │                          # 5 items, 2 camps, 3 vehicles, localities & arterials
+│   │                          # 5 items, 3 camps, 3 vehicles, localities & arterials
 │   ├── services/
 │   │   ├── geometry.ts        # Spherical segment-to-circle flood intersection & detours
 │   │   ├── locationService.ts # Isolated LocationService + SimulatedLocationService
