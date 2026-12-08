@@ -1,0 +1,6 @@
+{
+  "name": "Relief Swarm",
+  "description": "Hyderabad flood relief logistics simulator with live Open-Meteo weather, Google Maps & Routes API rerouting, deterministic dispatch agents, and Gemini explanations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

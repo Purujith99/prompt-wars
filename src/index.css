@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Roboto Flex", system-ui, -apple-system, sans-serif;
+  --color-page: #121212;
+  --color-surface: #1F1F1F;
+  --color-surface-active: #D6D6D6;
+  --color-ink: #E6E6E6;
+  --color-ink-muted: #9E9E9E;
+  --color-ink-inverse: #121212;
+  --color-alert: #FF5A4F;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: #121212;
+    color: #E6E6E6;
+    font-family: "Roboto Flex", system-ui, -apple-system, sans-serif;
+  }
+
+  button,
+  input,
+  select,
+  a {
+    outline-color: #D6D6D6;
+  }
+
+  :focus-visible {
+    outline: 2px solid #D6D6D6;
+    outline-offset: 2px;
+  }
+}
+
+.kpi-number {
+  font-family: "Roboto Flex", system-ui, sans-serif;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
