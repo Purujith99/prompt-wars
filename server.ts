@@ -5,6 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type { LatLng, RouteCandidate } from './src/data/types.ts';
+import { computePolylineLengthMeters } from './src/services/geometry.ts';
+import { LocalCorridorRouteProvider } from './src/services/routingService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,20 +18,7 @@ const PUBLIC_API_USER_AGENT = 'ReliefSwarm-Hyderabad-Logistics/1.0 (+https://ope
 
 const DEFAULT_OSRM_BASE_URL = 'https://router.project-osrm.org';
 const DEFAULT_NOMINATIM_BASE_URL = 'https://nominatim.openstreetmap.org';
-
-interface LatLng {
-  lat: number;
-  lng: number;
-}
-
-interface RouteCandidatePayload {
-  id: string;
-  label: string;
-  path: LatLng[];
-  distanceMeters: number;
-  durationSeconds: number;
-  source: 'osrm' | 'corridor-fallback';
-}
+const fallbackCorridorProvider = new LocalCorridorRouteProvider();
 
 interface GeocodedPlacePayload {
   id: string;
@@ -46,7 +36,7 @@ interface CacheEntry<T> {
 }
 
 const weatherCache: { entry: CacheEntry<unknown> | null } = { entry: null };
-const routeCache = new Map<string, CacheEntry<RouteCandidatePayload[]>>();
+const routeCache = new Map<string, CacheEntry<RouteCandidate[]>>();
 const geocodeSearchCache = new Map<string, CacheEntry<GeocodedPlacePayload[]>>();
 const geocodeReverseCache = new Map<string, CacheEntry<GeocodedPlacePayload>>();
 
@@ -63,7 +53,7 @@ let lastNominatimRequestAt = 0;
 // Serialize/pace outbound OSRM calls (~120ms gap) and deduplicate concurrent identical queries
 let osrmQueueTail: Promise<void> = Promise.resolve();
 let lastOsrmRequestAt = 0;
-const inFlightRouteRequests = new Map<string, Promise<RouteCandidatePayload[] | null>>();
+const inFlightRouteRequests = new Map<string, Promise<RouteCandidate[] | null>>();
 
 function scheduleOsrmSlot<T>(task: () => Promise<T>): Promise<T> {
   const run = osrmQueueTail.then(async () => {
@@ -198,97 +188,6 @@ function isConfiguredSecret(value: string | undefined): value is string {
   return trimmed.length > 8 && !trimmed.startsWith('MY_');
 }
 
-function haversineMeters(a: LatLng, b: LatLng): number {
-  const R = 6371000;
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(b.lat - a.lat);
-  const dLng = toRad(b.lng - a.lng);
-  const lat1 = toRad(a.lat);
-  const lat2 = toRad(b.lat);
-  const h =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
-}
-
-function pathLengthMeters(pts: LatLng[]): number {
-  let total = 0;
-  for (let i = 1; i < pts.length; i++) {
-    total += haversineMeters(pts[i - 1], pts[i]);
-  }
-  return total;
-}
-
-function sampleArcPath(start: LatLng, end: LatLng, offsetFactor: number, segments = 16): LatLng[] {
-  const dLat = end.lat - start.lat;
-  const dLng = end.lng - start.lng;
-  const len = Math.hypot(dLat, dLng) || 0.0001;
-  const perpLat = -dLng / len;
-  const perpLng = dLat / len;
-  const bow = Math.min(0.055, Math.max(0.008, len * Math.abs(offsetFactor))) * Math.sign(offsetFactor);
-
-  const pts: LatLng[] = [];
-  for (let i = 0; i <= segments; i++) {
-    const t = i / segments;
-    const wave = Math.sin(Math.PI * t);
-    const micro =
-      Math.sin(Math.PI * 3 * t) * 0.0012 * (offsetFactor === 0 ? 1 : Math.sign(offsetFactor));
-    pts.push({
-      lat: Number((start.lat + dLat * t + perpLat * (bow * wave + micro)).toFixed(6)),
-      lng: Number((start.lng + dLng * t + perpLng * (bow * wave + micro)).toFixed(6)),
-    });
-  }
-  return pts;
-}
-
-function buildViaPath(start: LatLng, via: LatLng, end: LatLng): LatLng[] {
-  const leg1 = sampleArcPath(start, via, 0.04, 10);
-  const leg2 = sampleArcPath(via, end, -0.04, 10);
-  return [...leg1, ...leg2.slice(1)];
-}
-
-function buildCorridorFallbackRoutes(
-  origin: LatLng,
-  destination: LatLng,
-  viaWaypoint?: LatLng,
-): RouteCandidatePayload[] {
-  const urbanSpeedMps = 7.8; // Static road-speed estimate (no simulated live traffic)
-
-  if (viaWaypoint) {
-    const viaPath = buildViaPath(origin, viaWaypoint, destination);
-    const dist = Math.round(pathLengthMeters(viaPath) * 1.12);
-    return [
-      {
-        id: 'corridor-detour',
-        label: 'Detour corridor via safe waypoint',
-        path: viaPath,
-        distanceMeters: dist,
-        durationSeconds: Math.max(60, Math.round(dist / urbanSpeedMps)),
-        source: 'corridor-fallback',
-      },
-    ];
-  }
-
-  const variants: Array<{ id: string; label: string; bow: number; speedMult: number }> = [
-    { id: 'corridor-primary', label: 'Primary arterial corridor', bow: 0.02, speedMult: 1.0 },
-    { id: 'corridor-east', label: 'Outer east bypass corridor', bow: 0.28, speedMult: 0.94 },
-    { id: 'corridor-west', label: 'Outer west bypass corridor', bow: -0.28, speedMult: 0.92 },
-  ];
-
-  return variants.map((v) => {
-    const pathPts = sampleArcPath(origin, destination, v.bow, 18);
-    const dist = Math.round(pathLengthMeters(pathPts) * 1.15);
-    return {
-      id: v.id,
-      label: v.label,
-      path: pathPts,
-      distanceMeters: dist,
-      durationSeconds: Math.max(60, Math.round(dist / (urbanSpeedMps * v.speedMult))),
-      source: 'corridor-fallback',
-    };
-  });
-}
-
 function describeWmoCode(code: number): string {
   const map: Record<number, string> = {
     0: 'Clear sky',
@@ -320,7 +219,7 @@ function getGeminiClient(): GoogleGenAI | null {
     apiKey: key.trim(),
     httpOptions: {
       headers: {
-        'User-Agent': 'aistudio-build',
+        'User-Agent': PUBLIC_API_USER_AGENT,
       },
     },
   });
@@ -592,8 +491,8 @@ async function startServer(): Promise<void> {
           };
 
           if (data.code === 'Ok' && Array.isArray(data.routes)) {
-            const parsed: RouteCandidatePayload[] = data.routes
-              .map((route, idx): RouteCandidatePayload | null => {
+            const parsed: RouteCandidate[] = data.routes
+              .map((route, idx): RouteCandidate | null => {
                 const rawCoords = route.geometry?.coordinates;
                 if (!Array.isArray(rawCoords) || rawCoords.length < 2) return null;
 
@@ -626,13 +525,13 @@ async function startServer(): Promise<void> {
                   path: pathPts,
                   distanceMeters: Math.max(
                     100,
-                    Math.round(route.distance ?? pathLengthMeters(pathPts)),
+                    Math.round(route.distance ?? computePolylineLengthMeters(pathPts)),
                   ),
                   durationSeconds: Math.max(60, Math.round(route.duration ?? 600)),
                   source: 'osrm',
                 };
               })
-              .filter((item): item is RouteCandidatePayload => item !== null);
+              .filter((item): item is RouteCandidate => item !== null);
 
             if (parsed.length > 0) {
               return parsed;
@@ -658,7 +557,11 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const fallbackRoutes = buildCorridorFallbackRoutes(origin, destination, validVia);
+    const fallbackRoutes = await fallbackCorridorProvider.fetchCandidates({
+      origin,
+      destination,
+      viaWaypoint: validVia,
+    });
     res.json({
       routes: fallbackRoutes,
       cached: false,
